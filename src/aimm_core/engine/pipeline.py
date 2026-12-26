@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Iterable, List
 from ..ai import AIResponse
 from ..digest import pending_digest_windows, send_due_digest
 from ..evaluations import (
+    ENDED,
     EXCLUDED,
     NOTIFIED,
     PENDING,
@@ -711,7 +712,10 @@ def status_candidates(
     for record in records:
         if record.stage != NOTIFIED or record.time < now - STATUS_LOOKBACK:
             continue
-        if record.state == SOLD or record.checked > now - STATUS_RECHECK_AFTER:
+        if record.state in (SOLD, ENDED) or record.checked > now - STATUS_RECHECK_AFTER:
+            continue
+        # an auction that ended (whatever it ended at) will not change any more
+        if record.ended_at:
             continue
         by_item.setdefault(record.item, []).append(record)
     picked: Dict[str, List[EvaluationRecord]] = {}
@@ -740,12 +744,26 @@ async def check_status(engine: "Engine", tenant: "Tenant", as_of: float | None =
             handle = tenant.marketplace_for(market_type)
             if handle is None:
                 continue
-            before = [(r.state, r.price, r.checked) for r in records]
+            before = [(r.state, r.price, r.checked, r.final_price, r.ended_at) for r in records]
             read = await handle.call(handle.instance.check_status, records, as_of)
             _spend(engine, handle, market_type, read)
             checked += read
-            for record, (state, price, was_checked) in zip(records, before, strict=True):
-                if (record.state, record.price, record.checked) == (state, price, was_checked):
+            for record, (state, price, was_checked, final_price, ended_at) in zip(
+                records, before, strict=True
+            ):
+                if (
+                    record.state,
+                    record.price,
+                    record.checked,
+                    record.final_price,
+                    record.ended_at,
+                ) == (
+                    state,
+                    price,
+                    was_checked,
+                    final_price,
+                    ended_at,
+                ):
                     continue
                 update_evaluation(
                     tenant.store,
@@ -755,6 +773,8 @@ async def check_status(engine: "Engine", tenant: "Tenant", as_of: float | None =
                     state=record.state,
                     price=record.price,
                     checked=record.checked or now,
+                    final_price=record.final_price,
+                    ended_at=record.ended_at,
                     now=when,
                     days=tenant.days,
                 )
@@ -852,7 +872,8 @@ async def clean(engine: "Engine", tenant: "Tenant | None", entry: QueueEntry) ->
             )
         if policy.delete_when_gone:
             for record in store.evaluation_query(None, marketplace=market_type):
-                if record.get("state") != SOLD:
+                # a listing that sold or whose auction ended is gone
+                if record.get("state") not in (SOLD, ENDED):
                     continue
                 removed += store.evaluation_delete(
                     record["tenant"],
