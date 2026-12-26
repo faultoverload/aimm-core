@@ -31,6 +31,8 @@ NOTIFIED = "notified"  # a notification was sent
 AVAILABLE = "available"
 PENDING = "pending"
 SOLD = "sold"
+# an auction that closed: it ended, at a price (the winning bid, or a reserve not met)
+ENDED = "ended"
 UNKNOWN = "unknown"
 
 DEFAULT_HISTORY_DAYS = 30
@@ -57,9 +59,13 @@ class EvaluationRecord:
     last_seen: float = 0.0  # last time the listing was in search results
     previous_price: str = ""  # the price before the latest change, "" if none
     price_changed: float = 0.0  # when the price last changed
-    state: str = UNKNOWN  # AVAILABLE, PENDING, SOLD or UNKNOWN
+    state: str = UNKNOWN  # AVAILABLE, PENDING, SOLD, ENDED or UNKNOWN
     state_changed: float = 0.0  # when the state last changed
     checked: float = 0.0  # last time the listing page was opened for its status
+    # an auction that ended: the price it ended at ("" if it is not known) and when it
+    # ended (0 if it is not known)
+    final_price: str = ""
+    ended_at: float = 0.0
 
     @classmethod
     def from_listing(
@@ -102,7 +108,7 @@ class EvaluationRecord:
                 values[name] = f.default
         values.update({k: v for k, v in value.items() if k in names})
         values["time"] = float(values["time"] or 0)
-        for name in ("last_seen", "price_changed", "state_changed", "checked"):
+        for name in ("last_seen", "price_changed", "state_changed", "checked", "ended_at"):
             values[name] = float(values[name] or 0)
         rating = values["rating"]
         values["rating"] = int(rating) if isinstance(rating, (int, float)) else None
@@ -227,7 +233,15 @@ def record_evaluation(
     try:
         old = _load(store, record.marketplace, record.id, record.item)
         if old is not None:
-            for name in ("previous_price", "price_changed", "state", "state_changed", "checked"):
+            for name in (
+                "previous_price",
+                "price_changed",
+                "state",
+                "state_changed",
+                "checked",
+                "final_price",
+                "ended_at",
+            ):
                 setattr(record, name, getattr(old, name))
             new_price, record.price = record.price, old.price
             apply_price(record, new_price, record.time)

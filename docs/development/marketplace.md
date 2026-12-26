@@ -27,6 +27,7 @@ finds its provider, secrets and testing.
 - [The listing page: get_listing_details](#the-listing-page-get_listing_details)
 - [Sellers](#sellers)
 - [Whether listings sold: check_status](#whether-listings-sold-check_status)
+  - [An auction that ended](#an-auction-that-ended)
 - [URLs](#urls)
 - [Locations](#locations)
 - [Being polite: delays, quotas and caches](#being-polite-delays-quotas-and-caches)
@@ -596,6 +597,46 @@ def check_status(
   returns 0.
 - Handle errors per record (skip the record, or stop on a rate limit as aimm-ebay does): an
   exception from the method only logs a warning, and the digest uses what was known.
+
+### An auction that ended
+
+An auction does not sell or stay available: it ends, at a price. Set the state `ENDED`
+(from `aimm_core.evaluations`) and the two fields that say how it ended:
+
+```python
+from aimm_core.evaluations import ENDED
+
+
+def check_status(
+    self: "ExampleMarketplace", records: List[EvaluationRecord], as_of: float | None = None
+) -> int:
+    """Set each record's state, price and the time it was checked; the number read."""
+    read = 0
+    for record in records:
+        entry = self.entry(record.id)
+        if entry is None:
+            continue
+        if str(entry.get("status")) == "ended":
+            # the auction closed: at this price, at this time
+            record.state = ENDED
+            record.final_price = price_text(entry.get("final_price", 0))
+            record.ended_at = float(entry.get("ended_at", 0))
+        else:
+            record.state = AVAILABLE
+        record.checked = self.store.now() if self.store is not None else time.time()
+        read += 1
+    return read
+```
+
+- `final_price` is the price the auction ended at (the winning bid, or the reserve that
+  was not met), as text, like `price`; `ended_at` is when it ended, in epoch seconds.
+- A listing whose state is `ENDED` (or whose `ended_at` is known) is **not checked
+  again**: an auction that closed will not close again.
+- The digest shows the state and the price it ended at: `- Trek road bike, $250 ($310) ·
+  Ended`.
+- A marketplace whose terms say a listing that ended is gone may set `delete_when_gone`
+  (`DataPolicy`); the cleaner then deletes the record of a listing that sold **or** whose
+  auction ended.
 
 ## URLs
 

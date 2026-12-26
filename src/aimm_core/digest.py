@@ -41,6 +41,7 @@ from typing import (
 )
 
 from .evaluations import (
+    ENDED,
     EXCLUDED,
     NOTIFIED,
     PENDING,
@@ -85,10 +86,12 @@ class DigestListing:
     time: float
     rating: int | None = None
     comment: str = ""
-    # "sold", "pending" or ""
+    # "sold", "pending", "ended" or ""
     state: str = ""
     # from a marketplace whose listings are shown apart from others' (display_separately)
     separate: bool = False
+    # the price an auction ended at ("" if it is not known)
+    final_price: str = ""
 
 
 @dataclass
@@ -188,20 +191,21 @@ def _digest_listing(record: EvaluationRecord, separate: bool = False) -> DigestL
         time=record.time,
         rating=record.rating,
         comment=_shorten(record.ai_comment or record.reason or ""),
-        state=record.state if record.state in (SOLD, PENDING) else "",
+        state=record.state if record.state in (SOLD, PENDING, ENDED) else "",
         separate=separate,
+        final_price=record.final_price if record.state == ENDED else "",
     )
 
 
 def _is_update(record: EvaluationRecord, since: float, until: float) -> bool:
-    """An earlier notified listing that sold, went pending or changed price in the window.
+    """An earlier notified listing that sold, ended, went pending or changed price.
 
     The window's start is excluded: a change dated at a cutoff (by the status check before
     that digest) belongs to the digest ending there, not to the next one.
     """
     if record.stage != NOTIFIED or record.time >= since:
         return False
-    if record.state in (SOLD, PENDING) and since < record.state_changed <= until:
+    if record.state in (SOLD, PENDING, ENDED) and since < record.state_changed <= until:
         return True
     return bool(record.previous_price) and since < record.price_changed <= until
 
@@ -349,16 +353,18 @@ class _Format:
         rating = f"[{listing.rating}] " if listing.rating is not None else ""
         title = _shorten(listing.title, title_length) if title_length else listing.title
         price = f", {listing.price}" if listing.price else ""
+        # an auction that ended: the price it ended at, next to the state
+        final = f" ({listing.final_price})" if listing.final_price else ""
         comment = f": {listing.comment}" if with_comment and listing.comment else ""
         state = f" · {listing.state.capitalize()}" if listing.state else ""
         if self.fmt == "html":
             link = f'<a href="{html.escape(listing.url)}">{html.escape(title)}</a>'
             comment = f"<i>{self.text(comment)}</i>" if comment else ""
             tag = f" · <b>{listing.state.capitalize()}</b>" if listing.state else ""
-            return f"• {rating}{link}{self.text(price)}{tag}{comment}"
+            return f"• {rating}{link}{self.text(price + final)}{tag}{comment}"
         if self.fmt == "markdown":
-            return f"- {rating}[{self.text(title)}]({listing.url}){self.text(price + state + comment)}"
-        line = f"- {rating}{title}{price}{state}{comment}"
+            return f"- {rating}[{self.text(title)}]({listing.url}){self.text(price + final + state + comment)}"
+        line = f"- {rating}{title}{price}{final}{state}{comment}"
         return line if with_comment else f"{line}\n  {listing.url}"
 
 
@@ -415,7 +421,8 @@ def quiet_line(quiet: List[ItemDigest], digest: Digest) -> str:
 
 
 def _best_bet(item: ItemDigest) -> DigestListing | None:
-    return next((x for x in item.notified if x.state != SOLD), None)
+    """The listing to show as the best of an item: one that can still be bought."""
+    return next((x for x in item.notified if x.state not in (SOLD, ENDED)), None)
 
 
 def _phone_summaries(digest: Digest, f: _Format, totals: str) -> str:

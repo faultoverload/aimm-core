@@ -1076,9 +1076,14 @@ class Marketplace(Provider, Generic[TMarketplaceConfig, TItemConfig]):
         """Open the pages of these listings to update their status; the number read.
 
         Set what the page says on each record: ``state`` (``evaluations.AVAILABLE``,
-        ``PENDING``, ``SOLD``), ``price`` and ``checked`` (when it was read). The engine saves
-        the changes in the tenant's evaluations, a change found after ``as_of`` (a digest
-        cutoff) dated at it.
+        ``PENDING``, ``SOLD``, ``ENDED``), ``price`` and ``checked`` (when it was read). The
+        engine saves the changes in the tenant's evaluations, a change found after ``as_of``
+        (a digest cutoff) dated at it.
+
+        An auction that closed is the state ``ENDED``: set ``final_price`` to the price it
+        ended at (the winning bid, or the reserve that was not met) and ``ended_at`` to
+        when it ended. A listing whose state is ``ENDED`` (or whose ``ended_at`` is known)
+        is not checked again.
 
         Marketplaces that cannot tell whether a listing sold read none.
         """
