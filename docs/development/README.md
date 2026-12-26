@@ -11,6 +11,7 @@ or email service.
 | [ai.md](ai.md) | An AI service that rates listings and writes the daily digest's summaries. |
 | [notification.md](notification.md) | A push channel: a phone app, a chat service, a webhook. |
 | [email.md](email.md) | An email channel: HTML messages and the full daily digest. |
+| [ai-failure-policy.md](ai-failure-policy.md) | What aimm does with a listing no AI service could rate: the `ai_failure_policy` option. |
 
 The rest of this page covers what every plugin shares.
 

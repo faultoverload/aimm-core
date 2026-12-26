@@ -41,6 +41,7 @@ from ..digest import pending_digest_windows, send_due_digest
 from ..evaluations import (
     EXCLUDED,
     NOTIFIED,
+    PENDING,
     REJECTED,
     SOLD,
     EvaluationRecord,
@@ -53,6 +54,10 @@ from ..evaluations import (
 from ..listing import Listing
 from ..marketplaces import supported_marketplaces
 from ..marketplaces.base import (
+    AI_FAILURE_NOTIFY_NONE,
+    AI_FAILURE_POLICIES,
+    AI_FAILURE_QUEUE,
+    DEFAULT_AI_FAILURE_POLICY,
     DEFAULT_RATING,
     DataPolicy,
     ItemConfig,
@@ -510,6 +515,16 @@ async def rate(
     return AIResponse(5, AIResponse.NOT_EVALUATED)
 
 
+def ai_failure_policy(item_config: ItemConfig, marketplace_config: MarketplaceConfig) -> str:
+    """What aimm does with a listing no AI service could rate.
+
+    The item's policy, else the marketplace's, else aimm's long-standing behaviour
+    (notify the listing anyway).
+    """
+    policy = resolve_option("ai_failure_policy", item_config, marketplace_config)
+    return policy if policy in AI_FAILURE_POLICIES else DEFAULT_AI_FAILURE_POLICY
+
+
 async def evaluate(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
     """Rate the listing with the item's AI services."""
     job = _job(tenant, entry)
@@ -518,6 +533,45 @@ async def evaluate(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> Non
     listing, item_config, marketplace_config, _ = job
     res = await rate(tenant, listing, item_config, marketplace_config)
     log_rating(tenant, listing, item_config.name, res)
+    if res.comment == AIResponse.NOT_EVALUATED:
+        # no AI service answered: the policy decides what happens to the listing
+        policy = ai_failure_policy(item_config, marketplace_config)
+        if policy == AI_FAILURE_QUEUE:
+            # hold the listing until an AI service answers: it is rated again later
+            delay = engine.options.ai_failure_retry_delay
+            tenant.logger.info(
+                f"""{hilight("[AI]", "warn")} No AI answered for {hilight(listing.title)}: """
+                f"""it is rated again in {delay:.0f} seconds."""
+            )
+            engine.enqueue(
+                "evaluate",
+                tenant,
+                entry.payload,
+                run=entry.run,
+                delay=delay,
+                key=f"{entry.payload.get('item')}:{entry.payload.get('marketplace')}:{listing.id}",
+            )
+            return
+        if policy == AI_FAILURE_NOTIFY_NONE:
+            # nothing is notified: the listing is recorded as pending, to be rated later
+            tenant.logger.info(
+                f"""{hilight("[AI]", "warn")} No AI answered for {hilight(listing.title)}: """
+                f"""it is not notified."""
+            )
+            record_evaluation(
+                tenant.store,
+                EvaluationRecord.from_listing(
+                    listing,
+                    item=item_config.name,
+                    stage=EXCLUDED,
+                    reason="no AI service answered",
+                    state=PENDING,
+                    now=tenant.store.now(),
+                ),
+                days=tenant.days,
+            )
+            tenant.counter.increment(CounterItem.EXCLUDED_LISTING, item_config.name)
+            return
     engine.enqueue("decide", tenant, {**entry.payload, "rating": asdict(res)}, run=entry.run)
 
 

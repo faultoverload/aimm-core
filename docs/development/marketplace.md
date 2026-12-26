@@ -75,6 +75,7 @@ reads them (`resolve_option`, below) and applies those that its site supports:
 | `exclude_sellers`, `seller_locations`, `seller_min_rating` | Filters aimm applies itself. |
 | `max_price_value`, `max_distance_miles` | Numbers, 0 or more: ceilings aimm applies itself, in the `quick` stage, before the listing is opened or the AI asked (`max_price` is only a prompt and a search option). The price is compared in the listing's own currency (a price in a currency not in `currency` is not compared). A listing whose price or distance is unknown is kept. |
 | `rating`, `ai`, `prompt`, `extra_prompt`, `rating_prompt` | For the AI and the decision; aimm's. |
+| `ai_failure_policy` | What aimm does with a listing no AI service could rate: `notify_all` (the default), `notify_none` or `queue`. See [ai-failure-policy.md](ai-failure-policy.md). |
 
 `ItemConfig` adds the item's own options: `search_phrases` (required: a non-empty list of
 strings), `description`, `keywords`, `title_keywords`, `antikeywords`, `marketplace`, and
