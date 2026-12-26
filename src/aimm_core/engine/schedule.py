@@ -87,15 +87,21 @@ def next_interval(
     max_search_interval: int | None,
     rng: random.Random | None = None,
     stretch: float = 1.0,
+    minimum: float = 0.0,
 ) -> float:
     """The next search: a random time between the two intervals from now.
 
     Without ``max_search_interval``, the interval varies up to half again as long.
-    ``stretch`` multiplies both (a quota running low).
+    ``stretch`` multiplies both (a quota running low). ``minimum`` is the smallest gap
+    between two searches that may be asked for (a marketplace's Crawl-delay): the search
+    comes later, never earlier.
     """
     low = max(search_interval or DEFAULT_SEARCH_INTERVAL, 1)
     high = max(max_search_interval or int(low * 1.5), low)
-    return now + (rng or random).uniform(low, high) * stretch
+    gap = (rng or random).uniform(low, high) * stretch
+    if minimum > gap:
+        gap = minimum
+    return now + gap
 
 
 def _start_at_times(pattern: str, start: datetime) -> Iterable[datetime]:
