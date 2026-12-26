@@ -117,7 +117,9 @@ class TestSchema:
         assert expected <= names
         conn.close()
 
-    def test_the_run_and_source_health_tables_the_counters_card_needs(self, tmp_path: Path) -> None:
+    def test_the_run_and_source_health_tables_the_counters_card_needs(
+        self, tmp_path: Path
+    ) -> None:
         # the AI-counters card writes runs and source_health; the DDL is ours
         conn = _connect(tmp_path / "eh.db")
         apply_migrations(conn)
@@ -130,9 +132,7 @@ class TestSchema:
     def test_a_listing_is_unique_per_source_and_native_id(self, tmp_path: Path) -> None:
         conn = _connect(tmp_path / "eh.db")
         apply_migrations(conn)
-        conn.execute(
-            "INSERT INTO hunts (id, name) VALUES ('estate-sale', 'Estate sale')"
-        )
+        conn.execute("INSERT INTO hunts (id, name) VALUES ('estate-sale', 'Estate sale')")
         conn.execute(
             "INSERT INTO listings (source_id, source_listing_id, hunt_id, url, title, "
             "content_hash) VALUES ('peoples', 'peoples:LOT-1', 'estate-sale', "
@@ -187,9 +187,7 @@ class TestSchema:
             "content_hash) VALUES ('s', 's:1', 'h', 'https://x/1', 'A', 'hash1')"
         )
         listing_id = conn.execute("SELECT id FROM listings").fetchone()[0]
-        conn.execute(
-            "INSERT INTO watchlist (listing_id, hunt_id) VALUES (?, 'h')", (listing_id,)
-        )
+        conn.execute("INSERT INTO watchlist (listing_id, hunt_id) VALUES (?, 'h')", (listing_id,))
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(
                 "INSERT INTO watchlist (listing_id, hunt_id) VALUES (?, 'h')", (listing_id,)
@@ -200,16 +198,10 @@ class TestSchema:
         conn = _connect(tmp_path / "eh.db")
         apply_migrations(conn)
         conn.execute("INSERT INTO source_health (source_id, state) VALUES ('peoples', 'ok')")
-        conn.execute(
-            "UPDATE source_health SET state='blocked' WHERE source_id='peoples'"
-        )
+        conn.execute("UPDATE source_health SET state='blocked' WHERE source_id='peoples'")
         with pytest.raises(sqlite3.IntegrityError):
-            conn.execute(
-                "INSERT INTO source_health (source_id, state) VALUES ('peoples', 'ok')"
-            )
-        assert (
-            conn.execute("SELECT state FROM source_health").fetchone()["state"] == "blocked"
-        )
+            conn.execute("INSERT INTO source_health (source_id, state) VALUES ('peoples', 'ok')")
+        assert conn.execute("SELECT state FROM source_health").fetchone()["state"] == "blocked"
         conn.close()
 
     def test_the_schema_sql_file_matches_the_migrations(self) -> None:

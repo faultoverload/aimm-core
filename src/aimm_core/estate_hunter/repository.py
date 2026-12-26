@@ -19,7 +19,7 @@ import hashlib
 import json
 import re
 import sqlite3
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 __all__ = [
     "LISTING_RETENTION_DAYS",
@@ -191,7 +191,8 @@ class Repository:
         pickup_address: str = "",
         city: str = "",
         state: str = "",
-        zip: str = "",
+        # the column is named "zip"; the parameter may not shadow the builtin
+        zip_code: str = "",
         distance_miles: float | None = None,
         seller: str = "",
         seller_id: str = "",
@@ -286,8 +287,8 @@ class Repository:
                     city,
                     state,
                     state,
-                    zip,
-                    zip,
+                    zip_code,
+                    zip_code,
                     distance_miles,
                     seller,
                     seller,
@@ -342,7 +343,7 @@ class Repository:
                     pickup_address,
                     city,
                     state,
-                    zip,
+                    zip_code,
                     distance_miles,
                     seller,
                     seller_id,
@@ -368,9 +369,7 @@ class Repository:
 
     def get_listing(self, listing_id: int) -> Optional[Dict[str, Any]]:
         """A listing by its id, None when there is none."""
-        row = self.conn.execute(
-            "SELECT * FROM listings WHERE id = ?", (listing_id,)
-        ).fetchone()
+        row = self.conn.execute("SELECT * FROM listings WHERE id = ?", (listing_id,)).fetchone()
         return _row(row)
 
     def get_listing_by_identity(
@@ -447,8 +446,14 @@ class Repository:
         )
         self.conn.commit()
 
-    def set_status(self, listing_id: int, status: str, *, final_price: float | None = None,
-                   closed_at: float | None = None) -> None:
+    def set_status(
+        self,
+        listing_id: int,
+        status: str,
+        *,
+        final_price: float | None = None,
+        closed_at: float | None = None,
+    ) -> None:
         """Set a listing's status (active / ended / sold / won)."""
         self.conn.execute(
             """
@@ -585,7 +590,9 @@ class Repository:
             (listing_id, hunt_id, action, note, created_at, int(processed), rules_version),
         )
         self.conn.commit()
-        row = self.conn.execute("SELECT * FROM user_actions WHERE id = last_insert_rowid()").fetchone()
+        row = self.conn.execute(
+            "SELECT * FROM user_actions WHERE id = last_insert_rowid()"
+        ).fetchone()
         result = _row(row)
         assert result is not None
         return result
@@ -664,9 +671,7 @@ class Repository:
 
     def unwatch(self, listing_id: int) -> bool:
         """Stop following a listing; False when it was not followed."""
-        cursor = self.conn.execute(
-            "DELETE FROM watchlist WHERE listing_id = ?", (listing_id,)
-        )
+        cursor = self.conn.execute("DELETE FROM watchlist WHERE listing_id = ?", (listing_id,))
         self.conn.commit()
         return cursor.rowcount > 0
 
@@ -998,9 +1003,7 @@ class Repository:
         # the verdicts and the watchlist go with their listing (the foreign keys do it, but
         # the counts are what the caller logs)
         before = self.conn.execute("SELECT COUNT(*) FROM verdicts").fetchone()[0]
-        cursor = self.conn.execute(
-            "DELETE FROM listings WHERE last_seen_at < ?", (cutoff,)
-        )
+        cursor = self.conn.execute("DELETE FROM listings WHERE last_seen_at < ?", (cutoff,))
         removed["listings"] = cursor.rowcount
         after = self.conn.execute("SELECT COUNT(*) FROM verdicts").fetchone()[0]
         removed["verdicts"] = int(before) - int(after)

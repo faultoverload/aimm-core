@@ -159,6 +159,7 @@ unfixable = [
 "tests/*" = ["S101"]
 # queries are built from fixed SQL and placeholders; values are always parameters
 "src/aimm_core/store/sqlite.py" = ["S608"]
+"src/aimm_core/estate_hunter/repository.py" = ["S608"]
 
 [tool.ruff.lint.flake8-bugbear]
 # field factories that only wrap dataclasses.field(...) with metadata (RUF009)

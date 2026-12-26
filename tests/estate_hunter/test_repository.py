@@ -208,6 +208,24 @@ class TestListings:
         assert listing is not None
         assert listing["content_hash"] == content_hash("A monitor", "a nice monitor")
 
+    def test_the_zip_code_is_kept(self, repo: Repository) -> None:
+        repo.add_hunt("h", "H")
+        listing = repo.upsert_listing(
+            source_id="peoples",
+            source_listing_id="peoples:1",
+            hunt_id="h",
+            url="https://peoples/1",
+            title="A",
+            content_hash="a",
+            city="Austin",
+            state="TX",
+            zip_code="78701",
+        )
+        assert listing is not None
+        assert listing["zip"] == "78701"
+        assert listing["city"] == "Austin"
+        assert listing["state"] == "TX"
+
 
 class TestVerdicts:
     def test_a_verdict_is_written_and_read_back(self, repo: Repository) -> None:
@@ -249,9 +267,7 @@ class TestVerdicts:
             content_hash="a",
         )
         assert listing is not None
-        repo.add_verdict(
-            listing_id=listing["id"], hunt_id="h", verdict="SKIP", rules_version=1
-        )
+        repo.add_verdict(listing_id=listing["id"], hunt_id="h", verdict="SKIP", rules_version=1)
         repo.add_verdict(
             listing_id=listing["id"], hunt_id="h", verdict="INTEREST", rules_version=1
         )
@@ -270,9 +286,7 @@ class TestVerdicts:
             content_hash="a",
         )
         assert listing is not None
-        repo.add_verdict(
-            listing_id=listing["id"], hunt_id="h", verdict="SKIP", rules_version=1
-        )
+        repo.add_verdict(listing_id=listing["id"], hunt_id="h", verdict="SKIP", rules_version=1)
         repo.add_verdict(
             listing_id=listing["id"], hunt_id="h", verdict="INTEREST", rules_version=2
         )
@@ -289,9 +303,7 @@ class TestVerdicts:
             content_hash="a",
         )
         assert listing is not None
-        repo.add_verdict(
-            listing_id=listing["id"], hunt_id="h", verdict="SKIP", rules_version=1
-        )
+        repo.add_verdict(listing_id=listing["id"], hunt_id="h", verdict="SKIP", rules_version=1)
         repo.add_verdict(
             listing_id=listing["id"], hunt_id="h", verdict="INTEREST", rules_version=2
         )
@@ -332,9 +344,7 @@ class TestUserActions:
             content_hash="a",
         )
         assert listing is not None
-        action = repo.add_user_action(
-            listing_id=listing["id"], hunt_id="h", action="interest"
-        )
+        action = repo.add_user_action(listing_id=listing["id"], hunt_id="h", action="interest")
         repo.mark_actions_processed([action["id"]])
         assert repo.list_user_actions(hunt_id="h", processed=False) == []
         assert len(repo.list_user_actions(hunt_id="h")) == 1
@@ -555,9 +565,7 @@ class TestRetention:
         repo.add_verdict(
             listing_id=old["id"], hunt_id="h", verdict="SKIP", rules_version=1, created_at=0.0
         )
-        repo.add_user_action(
-            listing_id=old["id"], hunt_id="h", action="skip", created_at=0.0
-        )
+        repo.add_user_action(listing_id=old["id"], hunt_id="h", action="skip", created_at=0.0)
         removed = repo.apply_retention(now=1000.0 * 24 * 3600)
         assert removed["listings"] == 1
         assert removed["verdicts"] == 1
@@ -576,9 +584,7 @@ class TestRetention:
             last_seen_at=0.0,
         )
         assert old is not None
-        repo.add_user_action(
-            listing_id=old["id"], hunt_id="h", action="skip", created_at=0.0
-        )
+        repo.add_user_action(listing_id=old["id"], hunt_id="h", action="skip", created_at=0.0)
         repo.apply_retention(now=1000.0 * 24 * 3600)
         actions = repo.list_user_actions(hunt_id="h")
         assert len(actions) == 1
