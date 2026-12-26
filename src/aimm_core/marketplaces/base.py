@@ -48,6 +48,15 @@ LOCATION = "location"  # option belongs to the search_region / search_city group
 # notify listings the AI rates at least this, unless `rating` is set
 DEFAULT_RATING = 4
 
+# what aimm does with a listing no AI service could rate: notify it anyway (the
+# long-standing behaviour), notify nobody, or hold it until the AI answers
+AI_FAILURE_NOTIFY_ALL = "notify_all"
+AI_FAILURE_NOTIFY_NONE = "notify_none"
+AI_FAILURE_QUEUE = "queue"
+AI_FAILURE_POLICIES = (AI_FAILURE_NOTIFY_ALL, AI_FAILURE_NOTIFY_NONE, AI_FAILURE_QUEUE)
+# the policy of an item that sets none
+DEFAULT_AI_FAILURE_POLICY = AI_FAILURE_NOTIFY_ALL
+
 
 def option(
     fallback: Fallback | None,
@@ -185,6 +194,19 @@ class MarketItemCommonConfig(BaseConfig):
     # marketplace works out, in ``Listing.extras``). Unlike max_price, not only a prompt.
     max_price_value: float | None = option(Fallback.NOT_NONE)
     max_distance_miles: float | None = option(Fallback.NOT_NONE)
+    # what aimm does with a listing no AI service could rate: notify it anyway
+    # ("notify_all"), notify nobody ("notify_none"), or hold it until the AI answers
+    # ("queue")
+    ai_failure_policy: str | None = option(Fallback.NOT_NONE)
+
+    def handle_ai_failure_policy(self: "MarketItemCommonConfig") -> None:
+        if self.ai_failure_policy is None:
+            return
+        if self.ai_failure_policy not in AI_FAILURE_POLICIES:
+            raise ValueError(
+                f"Item {hilight(self.name)} ai_failure_policy must be one of "
+                f"{', '.join(AI_FAILURE_POLICIES)}."
+            )
 
     def handle_ai(self: "MarketItemCommonConfig") -> None:
         if self.ai is None:

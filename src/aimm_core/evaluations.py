@@ -71,6 +71,7 @@ class EvaluationRecord:
         rating: int | None = None,
         ai_comment: str = "",
         reason: str = "",
+        state: str = UNKNOWN,
         now: float | None = None,
     ) -> "EvaluationRecord":
         return cls(
@@ -88,6 +89,7 @@ class EvaluationRecord:
             rating=rating,
             ai_comment=ai_comment,
             reason=reason,
+            state=state,
         )
 
     @classmethod

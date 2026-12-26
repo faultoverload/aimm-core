@@ -28,4 +28,8 @@ __all__ = [
     "current_version",
     "product_tables",
     "schema_path",
+<<<<<<< HEAD
 ]
+=======
+]
+>>>>>>> origin/estate-hunter/product-schema
