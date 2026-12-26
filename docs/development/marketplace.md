@@ -238,6 +238,9 @@ class ExampleMarketplace(Marketplace[ExampleMarketplaceConfig, ExampleItemConfig
 | `supports_regions` | `False` | Whether sections may use `search_region` (`[region.*]` sections). |
 | `strict_locations` | `False` | Whether a `search_city` value can only be looked up, never worked out from a place's name (see [Locations](#locations)). |
 | `search_page_delay`, `listing_page_delay`, `profile_page_delay` | `5` | Seconds the engine waits after reading a search page, an uncached listing page and a seller's profile. Keep them for a website; set them to `0` where the plugin paces itself or nothing is fetched. |
+| `host` | `""` | The site this marketplace reads. Two marketplaces that read the same site name the same host, so that aimm keeps one gap between their requests. Empty: the marketplace's own `market_type` is the host. |
+| `crawl_delay` | `0.0` | The minimum seconds between two requests to the host (a `Crawl-delay` in its robots.txt). The gap is kept between every request to the host, not only between those of one section or one hunt. `0`: no minimum. |
+| `jitter` | `0.0` | The seconds of random extra wait added to the crawl delay, so that the requests of one host are spread out instead of all released at the same moment. |
 | `display_separately` | `False` | Whether the marketplace's listings must never be mixed with other marketplaces' in one message (a marketplace's terms may require it). |
 | `is_default` | `False` | The type of a section that names none when several marketplaces are installed. |
 | `thread_safe` | `False` | Whether the engine may call one instance from several threads at once. Leave it `False` unless you are sure. |
@@ -659,6 +662,29 @@ gives you these tools, and you should use them:
   `profile_page_delay` seconds (5 by default) after each search page, each uncached listing
   page and each profile. Keep them for a website. Set them to 0 only where the plugin paces
   itself (aimm-ebay's client) or fetches nothing (the example's cached feed).
+- **The host's Crawl-delay.** A site may ask for a minimum gap between the requests to it
+  (a `Crawl-delay` in its robots.txt). That gap belongs to the **host**, not to one section
+  or one tenant: two hunts that search the same site at the same time must not both ask at
+  once. A marketplace declares it with two class attributes:
+
+  ```python
+  class ExampleMarketplace(Marketplace[...]):
+      # the site this marketplace reads; two marketplaces that read the same site name
+      # the same host, so that aimm keeps one gap between their requests.
+      # Empty: the marketplace's own market_type is the host.
+      host = "example.com"
+      # the minimum seconds between two requests to the host; 0: no minimum
+      crawl_delay = 10.0
+      # the seconds of random extra wait added to it, so that the requests of one host
+      # do not all come at the same moment
+      jitter = 2.0
+  ```
+
+  The engine waits for the gap before every call to a marketplace of that host, and never
+  searches the marketplace sooner than the gap after the last one. The gap is the longest one
+  the host was asked for, so a marketplace with a short delay cannot shorten the gap of
+  another one. The jitter is added on top of the gap: it makes the wait longer, never
+  shorter.
 - **Shared reads.** Identical searches of several tenants are read once, and a listing page
   read for one tenant serves every tenant (until the data policy's `max_age`). A seller's
   profile is read at most once a month.

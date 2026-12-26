@@ -12,13 +12,16 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from dataclasses import asdict, dataclass, field
 from logging import Logger
 from typing import Any, Callable, Dict, List, Set, TypeVar
 
+from ..marketplaces.base import host_of
 from ..plugins import ResourcePool
 from ..store import StoreScope
 from ..utils import hash_dict, hilight
+from .crawl_delay import HostGates
 
 __all__ = ["Handle", "ProviderPool", "section_hash"]
 
@@ -54,13 +57,52 @@ class Handle:
     users: Set[str] = field(default_factory=set)
     # one call at a time, unless the class is thread_safe
     lock: threading.Lock | None = None
+    # the gates of the engine: the minimum gap between the requests to each host. The same
+    # gates for every handle, so that the handles of one host keep one gap between them.
+    gates: HostGates | None = None
+
+    def gate_host(self: "Handle") -> str:
+        """The host this handle reads: the one its instance names, else its market type."""
+        return host_of(self.instance)
+
+    def gate_delay(self: "Handle") -> float:
+        """The minimum gap between two requests to the host of this handle, in seconds."""
+        return float(getattr(self.instance, "crawl_delay", 0.0) or 0.0)
+
+    def gate_jitter(self: "Handle") -> float:
+        """The random extra wait added to the gap of the host of this handle, in seconds."""
+        return float(getattr(self.instance, "jitter", 0.0) or 0.0)
+
+    def sleep(self: "Handle", seconds: float) -> None:
+        """Wait before a request: the gap of the host, then the delay the class asks for.
+
+        The gap comes first: the host must not be asked again before the time it asked
+        for. The class's own delay (after a page) comes after it.
+        """
+        if seconds > 0:
+            time.sleep(seconds)
 
     def call_sync(self: "Handle", fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         """Call a method of the instance from the current thread, under its lock."""
         if self.lock is None:
-            return fn(*args, **kwargs)
+            return self._gated(fn, *args, **kwargs)
         with self.lock:
+            return self._gated(fn, *args, **kwargs)
+
+    def _gated(self: "Handle", fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+        """Call a method of the instance, keeping the host's minimum gap between calls."""
+        gates = self.gates
+        if gates is None:
             return fn(*args, **kwargs)
+        host = self.gate_host()
+        delay = self.gate_delay()
+        jitter = self.gate_jitter()
+        wait = gates.wait_time(host, delay, jitter=jitter)
+        if wait > 0:
+            self.sleep(wait)
+        # the request starts now: the host is asked for the gap from now on
+        gates.enter(host, delay, jitter=jitter)
+        return fn(*args, **kwargs)
 
     async def call(self: "Handle", fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         """Call a method of the instance in a worker thread, under its lock."""
@@ -75,11 +117,15 @@ class ProviderPool:
         store: StoreScope,
         resources: ResourcePool,
         logger: Logger | None = None,
+        gates: HostGates | None = None,
     ) -> None:
         # the shared area of the store, given to every instance
         self.store = store
         self.resources = resources
         self.logger = logger
+        # the gates of the engine: the minimum gap between the requests to each host. They
+        # are the same for every instance, so that two instances of one host keep one gap.
+        self.gates = gates
         self._handles: Dict[str, Handle] = {}
         self._lock = threading.Lock()
 
@@ -106,6 +152,7 @@ class ProviderPool:
                     key,
                     instance,
                     lock=None if getattr(cls, "thread_safe", False) else threading.Lock(),
+                    gates=self.gates,
                 )
                 self._handles[key] = handle
             handle.users.add(tenant)

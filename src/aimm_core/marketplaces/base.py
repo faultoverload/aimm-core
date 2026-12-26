@@ -137,6 +137,16 @@ def location_value(entry: Any, market_type: str) -> str | None:
     return None
 
 
+def host_of(marketplace: Any) -> str:
+    """The host a marketplace reads: the one it names, else its market type.
+
+    Two marketplaces that read the same site name the same host, so that aimm keeps one
+    gap between their requests.
+    """
+    host = getattr(marketplace, "host", "") or getattr(marketplace, "market_type", "")
+    return str(host)
+
+
 def _number_text(value: float) -> str:
     """A ceiling as people write it: 500, 500.5, not 500.0."""
     return f"{value:.2f}".rstrip("0").rstrip(".")
@@ -713,6 +723,17 @@ class Marketplace(Provider, Generic[TMarketplaceConfig, TItemConfig]):
     search_page_delay: ClassVar[float] = 5
     listing_page_delay: ClassVar[float] = 5
     profile_page_delay: ClassVar[float] = 5
+    # the host this marketplace reads: the site it asks for pages. Two marketplaces that
+    # read the same site name the same host, so that aimm keeps one gap between their
+    # requests. Empty: the marketplace's own market_type is the host.
+    host: ClassVar[str] = ""
+    # the minimum seconds between two requests to the host (a Crawl-delay in its
+    # robots.txt); 0: no minimum. The gap is kept between every request to the host, not
+    # only between those of one section or one hunt.
+    crawl_delay: ClassVar[float] = 0.0
+    # the seconds of random extra wait added to the crawl delay, so that the requests of
+    # one host are spread out instead of all released at the same moment
+    jitter: ClassVar[float] = 0.0
     # how aimm names the marketplace to users and to the AI ("eBay")
     display_name: ClassVar[str] = ""
     # how the marketplace is offered for a new section

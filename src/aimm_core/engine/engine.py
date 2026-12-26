@@ -48,6 +48,7 @@ from ..store import (
 )
 from ..utils import hash_dict, hilight
 from . import pipeline
+from .crawl_delay import HostGates
 from .providers import Handle, ProviderPool
 from .schedule import (
     Clock,
@@ -152,6 +153,9 @@ class Engine:
         self.resources = ResourcePool(self.logger)
         # searches and listing pages being read, shared by the tenants that ask at once
         self.inflight: Dict[Tuple[str, ...], asyncio.Future] = {}
+        # the minimum gap between the requests to each host (a Crawl-delay), shared by every
+        # tenant and every section that reads the same host
+        self.gates = HostGates()
         self.quotas: Quotas
         self.pool: ProviderPool
         self._opened = False
@@ -213,7 +217,7 @@ class Engine:
         if recover:
             self.store.recover()
         self.quotas = Quotas(self.store.shared)
-        self.pool = ProviderPool(self.store.shared, self.resources, self.logger)
+        self.pool = ProviderPool(self.store.shared, self.resources, self.logger, self.gates)
         # what installed packages run for as long as aimm does (aimm-browser's Chromium)
         self.resources.start_installed()
         self._opened = True
@@ -430,6 +434,8 @@ class Engine:
                 resolve_option("search_interval", item_config, marketplace_config),
                 resolve_option("max_search_interval", item_config, marketplace_config),
                 stretch=stretch,
+                # a marketplace that asks for a Crawl-delay is never searched sooner
+                minimum=handle.gate_delay(),
             )
 
         return next_run
