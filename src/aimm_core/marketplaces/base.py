@@ -128,6 +128,11 @@ def location_value(entry: Any, market_type: str) -> str | None:
     return None
 
 
+def _number_text(value: float) -> str:
+    """A ceiling as people write it: 500, 500.5, not 500.0."""
+    return f"{value:.2f}".rstrip("0").rstrip(".")
+
+
 def resolve_option(key: str, item: Any, marketplace: Any, site: str = "search") -> Any:
     """Value of a common option for an item, falling back to its marketplace."""
     cls: Any = type(item)  # a dataclass type, hashable for the lru_cache lookups
@@ -175,6 +180,11 @@ class MarketItemCommonConfig(BaseConfig):
     # sellers: where they are, and the lowest rating aimm accepts
     seller_locations: List[str] | None = option(Fallback.NOT_NONE)
     seller_min_rating: float | None = option(Fallback.NOT_NONE)
+    # ceilings applied on what the search page shows, before the listing is opened or the AI
+    # asked: the price in the listing's own currency, and the distance in miles (which the
+    # marketplace works out, in ``Listing.extras``). Unlike max_price, not only a prompt.
+    max_price_value: float | None = option(Fallback.NOT_NONE)
+    max_distance_miles: float | None = option(Fallback.NOT_NONE)
 
     def handle_ai(self: "MarketItemCommonConfig") -> None:
         if self.ai is None:
@@ -495,6 +505,20 @@ class MarketItemCommonConfig(BaseConfig):
                 f"Item {hilight(self.name)} seller_min_rating must be a number from 0 to 5."
             )
         self.seller_min_rating = float(value)
+
+    def _check_ceiling(self: "MarketItemCommonConfig", name: str) -> None:
+        value = getattr(self, name)
+        if value is None:
+            return
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+            raise ValueError(f"Item {hilight(self.name)} {name} must be a number, 0 or more.")
+        setattr(self, name, float(value))
+
+    def handle_max_price_value(self: "MarketItemCommonConfig") -> None:
+        self._check_ceiling("max_price_value")
+
+    def handle_max_distance_miles(self: "MarketItemCommonConfig") -> None:
+        self._check_ceiling("max_distance_miles")
 
     def handle_seller_locations(self: "MarketItemCommonConfig") -> None:
         if self.seller_locations is None:
@@ -884,6 +908,10 @@ class Marketplace(Provider, Generic[TMarketplaceConfig, TItemConfig]):
         description_available: bool = True,
     ) -> str | None:
         """Why the listing is excluded before the AI sees it, or None if it is not."""
+        # the price and the distance are on the search page: the cheapest way out
+        if (reason := self.ceiling_reason(item, item_config)) is not None:
+            return reason
+
         # get antikeywords from both item_config or config
         antikeywords = item_config.antikeywords
         text = item.title + " " + item.description
@@ -959,6 +987,44 @@ class Marketplace(Provider, Generic[TMarketplaceConfig, TItemConfig]):
                 )
             return f"seller rated {rating:g} out of 5"
 
+        return None
+
+    def listing_price(self: "Marketplace", item: Listing) -> float | None:
+        """The price of a listing as a number, for ``max_price_value``; None if unknown.
+
+        Override where a marketplace shows prices in a form the default (the number in
+        ``extras["price_value"]`` or in the displayed price) cannot read.
+        """
+        return item.price_value
+
+    def ceiling_reason(self: "Marketplace", item: Listing, item_config: TItemConfig) -> str | None:
+        """Why the price or the distance excludes the listing, or None (none, or not known)."""
+        ceiling = resolve_option("max_price_value", item_config, self.config)
+        if ceiling is not None:
+            currencies = resolve_option("currency", item_config, self.config) or []
+            currency = item.extras.get("price_currency")
+            # a price in another currency than the search's is not compared with its ceiling
+            comparable = not (
+                isinstance(currency, str)
+                and currencies
+                and currency.upper() not in {c.upper() for c in currencies}
+            )
+            price = self.listing_price(item) if comparable else None
+            if price is not None and price > ceiling:
+                if self.logger:
+                    self.logger.info(
+                        f"""{hilight("[Skip]", "fail")} Exclude {hilight(item.title)} {hilight("over the price ceiling", "fail")}: {item.price} > {_number_text(ceiling)}"""
+                    )
+                return f"over the price ceiling: {item.price} > {_number_text(ceiling)}"
+
+        max_distance = resolve_option("max_distance_miles", item_config, self.config)
+        distance = item.distance_miles
+        if max_distance is not None and distance is not None and distance > max_distance:
+            if self.logger:
+                self.logger.info(
+                    f"""{hilight("[Skip]", "fail")} Exclude {hilight(item.title)} {hilight("too far", "fail")}: {distance:g} miles > {_number_text(max_distance)}"""
+                )
+            return f"too far: {distance:g} miles > {_number_text(max_distance)}"
         return None
 
     def check_status(

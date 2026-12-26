@@ -73,6 +73,7 @@ reads them (`resolve_option`, below) and applies those that its site supports:
 | `min_price`, `max_price` | Strings: `"300"` or `"300 USD"`. |
 | `search_interval`, `max_search_interval`, `start_at` | When to search; the engine's scheduler reads them. |
 | `exclude_sellers`, `seller_locations`, `seller_min_rating` | Filters aimm applies itself. |
+| `max_price_value`, `max_distance_miles` | Numbers, 0 or more: ceilings aimm applies itself, in the `quick` stage, before the listing is opened or the AI asked (`max_price` is only a prompt and a search option). The price is compared in the listing's own currency (a price in a currency not in `currency` is not compared). A listing whose price or distance is unknown is kept. |
 | `rating`, `ai`, `prompt`, `extra_prompt`, `rating_prompt` | For the AI and the decision; aimm's. |
 
 `ItemConfig` adds the item's own options: `search_phrases` (required: a non-empty list of
@@ -283,7 +284,7 @@ Each step is a job on a queue; the plugin is called where the table says.
 | --- | --- | --- |
 | search | `prepare_search()`, `search_pages(item_config)`, then `read_search_page(page)` for each page. A listing that two pages show (another phrase, another city) goes on once, by its URL without the query. | yes |
 | seen | A listing aimm decided on before stops here, with its last-seen time and price updated, unless its price dropped, a reminder is due, or the item changed since. | |
-| quick | `exclusion_reason` on what the search page showed: `antikeywords`, `title_keywords`, `seller_locations` (against `location`), `exclude_sellers` (against `seller`), `seller_min_rating`. | |
+| quick | `exclusion_reason` on what the search page showed: `antikeywords`, `title_keywords`, `seller_locations` (against `location`), `exclude_sellers` (against `seller`), `seller_min_rating`, and the ceilings `max_price_value` (against `Listing.price_value`, which a marketplace can change by overriding `listing_price`) and `max_distance_miles` (against `Listing.distance_miles`, read from `extras["distance_miles"]`). | |
 | details | `get_listing_details(...)`, unless another tenant's search read it recently (the shared cache). | yes |
 | full | The keyword filters again with the description; `add_seller_info`, which reads the seller's profile at most once a month per seller; the seller filters again. | yes (`read_seller_profile`) |
 | evaluate | The item's AI services, in order, until one answers. | |
