@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
+
 from aimm_core.listing import Listing
 from aimm_core.store import StoreScope
 from aimm_core.testing import MemoryStore
@@ -58,3 +60,35 @@ def test_a_cached_value_of_another_shape_is_not_a_listing(aimm_cache: StoreScope
     aimm_cache.set(("listing-details", "https://demo.example/item/2"), {"title": "only"})
     assert Listing.from_cache("https://demo.example/item/2", aimm_cache) is None
     assert Listing.from_cache("https://demo.example/item/3", aimm_cache) is None
+
+
+def test_extras_carry_source_specific_data_and_are_not_shared_between_listings() -> None:
+    first, second = demo_listing("1"), demo_listing("2")
+    assert first.extras == {}
+    first.extras["end_time"] = 1_790_000_000
+    assert second.extras == {}
+    with_extras = demo_listing("3", extras={"current_bid": 25.0, "bid_count": 3})
+    assert with_extras.extras == {"current_bid": 25.0, "bid_count": 3}
+
+
+def test_the_hash_ignores_extras() -> None:
+    listing = demo_listing("1")
+    assert listing.hash == demo_listing("1", extras={"bid_count": 7, "end_time": 1}).hash
+
+
+def test_extras_survive_the_cache(aimm_cache: StoreScope) -> None:
+    extras = {"end_time": 1_790_000_000, "pickup_address": "1 Main St", "image_urls": ["a", "b"]}
+    demo_listing("1", extras=extras).to_cache("https://demo.example/item/1", aimm_cache)
+    cached = Listing.from_cache("https://demo.example/item/1", aimm_cache)
+    assert cached is not None
+    assert cached.extras == extras
+
+
+def test_details_cached_before_extras_existed_still_load(aimm_cache: StoreScope) -> None:
+    old = {
+        k: v for k, v in asdict(demo_listing("1")).items() if k != "extras"
+    }  # a cache entry written by a core without extras
+    aimm_cache.set(Listing.cache_key("https://demo.example/item/1"), old)
+    cached = Listing.from_cache("https://demo.example/item/1", aimm_cache)
+    assert cached is not None
+    assert cached.extras == {}

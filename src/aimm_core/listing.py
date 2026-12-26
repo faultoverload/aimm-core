@@ -37,6 +37,11 @@ class Listing:
     # the URLs of the listing's photos, where the marketplace gives them (``image`` is the main
     # one, and may or may not be among them). Not part of the hash.
     images: List[str] = field(default_factory=list)
+    # source-specific data that has no field of its own (an auction's end time, current bid and
+    # bid count, a lot number, a pickup address, a distance in miles...), as JSON-compatible
+    # values. A marketplace fills it in; nothing in the core reads a particular key. Not part
+    # of the hash: it changes (a bid arrives) without the listing being a different one.
+    extras: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def seller_state(self: "Listing") -> str:
@@ -66,6 +71,7 @@ class Listing:
                     "post_date",
                     "delivery",
                     "images",
+                    "extras",
                 )
             }
         )
