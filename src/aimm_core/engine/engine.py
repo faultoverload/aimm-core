@@ -106,6 +106,9 @@ class EngineOptions:
     # seconds between status checks of each tenant's notified listings, and cache cleanings
     status_interval: float = 12 * 60 * 60
     clean_interval: float = 60 * 60
+    # seconds before a listing that no AI service could rate is rated again (the
+    # "queue" failure policy)
+    ai_failure_retry_delay: float = 15 * 60
     # the longest a worker or the scheduler sleeps before looking again
     idle_wait: float = 1.0
     # seconds stop waits for the jobs being done
