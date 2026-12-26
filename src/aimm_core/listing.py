@@ -1,3 +1,4 @@
+import re
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Type
 
@@ -8,6 +9,32 @@ if TYPE_CHECKING:
 
 # when the details were cached, kept with them
 CACHED_AT = "_cached_at"
+
+# the first number of a displayed price: "$1,250.00", "350 USD", "USD 12.5", "$100 - $200"
+_PRICE_NUMBER = re.compile(r"\d[\d,]*(?:\.\d+)?|\.\d+")
+
+
+def parse_price(text: str) -> float | None:
+    """The number in a displayed price (the first, of a range), 0 for "Free", None if none."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    if text.lower() == "free":
+        return 0.0
+    found = _PRICE_NUMBER.search(text)
+    if found is None:
+        return None
+    try:
+        return float(found.group().replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _number(value: Any) -> float | None:
+    """``value`` as a float if it is a number (a bool is not one)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
 
 
 @dataclass
@@ -42,6 +69,21 @@ class Listing:
     # values. A marketplace fills it in; nothing in the core reads a particular key. Not part
     # of the hash: it changes (a bid arrives) without the listing being a different one.
     extras: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def price_value(self: "Listing") -> float | None:
+        """The price as a number, None where there is none.
+
+        What the marketplace gave in ``extras["price_value"]``, else the number read from the
+        displayed price. Not zero when unknown: an unknown price must not pass for a free one.
+        """
+        given = _number(self.extras.get("price_value"))
+        return given if given is not None else parse_price(self.price)
+
+    @property
+    def distance_miles(self: "Listing") -> float | None:
+        """How far it is, in miles, where the marketplace worked it out (``extras``)."""
+        return _number(self.extras.get("distance_miles"))
 
     @property
     def seller_state(self: "Listing") -> str:
