@@ -44,6 +44,8 @@ class MemoryStore(Store):
         self._ids = itertools.count(1)
         self._schedule: Dict[Tuple[str, str], float] = {}
         self._state: Dict[Tuple[str, str], str] = {}
+        # (tenant, run id) -> the run, as JSON
+        self._runs: Dict[Tuple[str, str], str] = {}
 
     # --- caches -------------------------------------------------------------------------------
 
@@ -321,6 +323,33 @@ class MemoryStore(Store):
             job.lease_until = now + lease
             return replace(job.entry, payload=loads(dumps(job.entry.payload)))
 
+    def claim_many(
+        self: "MemoryStore",
+        queue: str,
+        *,
+        limit: int,
+        lease: float,
+        tenant: str | None = None,
+    ) -> List[QueueEntry]:
+        now = self.clock()
+        with self._lock:
+            jobs = sorted(
+                (
+                    j
+                    for j in self._jobs.values()
+                    if j.entry.queue == queue
+                    and (tenant is None or j.entry.tenant == tenant)
+                    and self._claimable(j, now)
+                ),
+                key=self._order,
+            )[: max(0, int(limit))]
+            claimed: List[QueueEntry] = []
+            for job in jobs:
+                job.entry.state = CLAIMED
+                job.lease_until = now + lease
+                claimed.append(replace(job.entry, payload=loads(dumps(job.entry.payload))))
+            return claimed
+
     def finish(self: "MemoryStore", entry_id: int) -> None:
         with self._lock:
             self._jobs.pop(entry_id, None)
@@ -441,6 +470,23 @@ class MemoryStore(Store):
         with self._lock:
             for key in [k for k in self._schedule if k[0] == tenant and timer in (None, k[1])]:
                 del self._schedule[key]
+
+    # --- runs ---------------------------------------------------------------------------------
+
+    def run_get(self: "MemoryStore", tenant: str, run_id: str) -> Dict[str, Any] | None:
+        with self._lock:
+            found = self._runs.get((tenant, run_id))
+            return loads(found) if found is not None else None
+
+    def run_put(self: "MemoryStore", tenant: str, run_id: str, record: Mapping[str, Any]) -> None:
+        with self._lock:
+            self._runs[(tenant, run_id)] = dumps(dict(record))
+
+    def run_list(self: "MemoryStore", tenant: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            found = [loads(text) for (t, _), text in self._runs.items() if t == tenant]
+        found.sort(key=lambda r: float(r.get("started_at") or 0), reverse=True)
+        return found
 
     # --- state --------------------------------------------------------------------------------
 

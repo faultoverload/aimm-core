@@ -37,6 +37,7 @@ from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Iterable, List, Tuple
 
 from ..ai import AIResponse
+from ..batch import INTEREST, MAYBE, SKIP, BatchVerdict
 from ..digest import pending_digest_windows, send_due_digest
 from ..estate_hunter.retention import clean_store
 from ..evaluations import (
@@ -89,7 +90,7 @@ __all__ = [
 ]
 
 # the stages a search's listings go through before notification
-UPSTREAM = ("search", "seen", "quick", "details", "full", "evaluate", "decide")
+UPSTREAM = ("search", "seen", "quick", "details", "full", "evaluate", "evaluate_batch", "decide")
 
 # before a digest, the pages of listings notified this recently are opened again to see whether
 # they sold, at most this many per item, and not again within STATUS_RECHECK_AFTER
@@ -583,6 +584,156 @@ async def evaluate(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> Non
     engine.enqueue("decide", tenant, {**entry.payload, "rating": asdict(res)}, run=entry.run)
 
 
+# --- the batched evaluator -----------------------------------------------------------------------
+
+
+# what a verdict of a batched evaluation is worth on the scale of 1 to 5 that the rest of
+# the pipeline uses. The pipeline knows a rating, not a verdict, so the verdict is read as
+# the rating it stands for.
+VERDICT_SCORES = {INTEREST: 5, MAYBE: 3, SKIP: 1}
+
+
+def rating_of(verdict: BatchVerdict) -> AIResponse:
+    """The rating a verdict stands for, in the pipeline's own terms.
+
+    The reason the model gave is kept as the comment, so it reaches the log and the
+    evaluation record as an ordinary rating's comment does.
+    """
+    return AIResponse(
+        VERDICT_SCORES.get(verdict.verdict, 1),
+        verdict.reasoning or verdict.verdict,
+        name="AI (batched)",
+    )
+
+
+async def evaluate_batch(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
+    """Rate several listings at once: one request for the batch, one verdict each.
+
+    The listings wait for each other in the ``evaluate_batch`` queue. This stage takes up
+    to ``batch_size`` of them at once, asks the AI about them in one request, and sends
+    each of them on to ``decide`` with its own verdict. A listing the AI did not answer
+    for is asked for again, on its own, so that no listing is lost.
+
+    The stage works whatever the AI section says: with ``batch_mode = "per_listing"`` (the
+    default) the listings are rated one by one, which is what aimm always did, so a config
+    that says nothing keeps working.
+    """
+    limit = batch_size_of(tenant, entry)
+    claimed = engine.store.claim_many(
+        entry.queue, limit=limit, lease=engine.options.lease, tenant=entry.tenant
+    )
+    entries = [entry] + [e for e in claimed if e.id != entry.id]
+    groups = _batch_groups(tenant, entries)
+    for group in groups:
+        await _rate_group(engine, tenant, group)
+    # the jobs this stage took are its own now: they are finished here, not by the caller
+    for taken in claimed:
+        if taken.id != entry.id:
+            engine.store.finish(taken.id)
+
+
+def batch_size_of(tenant: "Tenant", entry: QueueEntry) -> int:
+    """How many listings one batch of this job may hold.
+
+    The size belongs to the AI service that answers: it is the one that reads the
+    listings. The first service of the item is asked, as the ordinary stages do.
+    """
+    target = tenant.target(entry.payload.get("item", ""), entry.payload.get("marketplace", ""))
+    if target is None:
+        return 1
+    item_config, marketplace_config, _ = target
+    for _, agent in tenant.agents(item_config, marketplace_config):
+        config = getattr(agent.instance, "config", None)
+        size = getattr(config, "batch_size", None)
+        if isinstance(size, int) and size > 0:
+            return size
+    return 1
+
+
+def _batch_groups(tenant: "Tenant", entries: List[QueueEntry]) -> List[List[QueueEntry]]:
+    """The jobs of a batch, grouped by what they have in common.
+
+    Only the listings of the same item in the same marketplace are rated together: they
+    share the rubric and the threshold. A job whose config no longer has the item is left
+    out (it is dropped, as it is in the ordinary stages).
+    """
+    groups: Dict[Tuple[str, str], List[QueueEntry]] = {}
+    for entry in entries:
+        item = entry.payload.get("item", "")
+        marketplace = entry.payload.get("marketplace", "")
+        if tenant.target(item, marketplace) is None:
+            continue
+        groups.setdefault((item, marketplace), []).append(entry)
+    return list(groups.values())
+
+
+async def _rate_group(engine: "Engine", tenant: "Tenant", group: List[QueueEntry]) -> None:
+    """Rate the listings of one group: one request for the batch, one verdict each."""
+    job = _job(tenant, group[0])
+    if job is None:
+        return
+    _, item_config, marketplace_config, _ = job
+    listings: List[Listing] = []
+    jobs: List[Tuple[QueueEntry, Listing]] = []
+    for entry in group:
+        found = _job(tenant, entry)
+        if found is None:
+            continue
+        listing = found[0]
+        listings.append(listing)
+        jobs.append((entry, listing))
+    if not listings:
+        return
+    verdicts = await _batch_verdicts(tenant, listings, item_config, marketplace_config)
+    for entry, listing in jobs:
+        verdict = verdicts.get(listing.id)
+        if verdict is None:
+            # the AI said nothing about this listing: it is not decided, and it is not
+            # lost either - it is asked for again, on its own, by the ordinary stage
+            engine.enqueue("evaluate", tenant, entry.payload, run=entry.run)
+            continue
+        res = rating_of(verdict)
+        log_rating(tenant, listing, item_config.name, res)
+        engine.enqueue(
+            "decide",
+            tenant,
+            {**entry.payload, "rating": asdict(res)},
+            run=entry.run,
+        )
+
+
+async def _batch_verdicts(
+    tenant: "Tenant",
+    listings: List[Listing],
+    item_config: ItemConfig,
+    marketplace_config: MarketplaceConfig,
+) -> Dict[str, BatchVerdict]:
+    """What the AI concluded about the listings of a batch, by listing id.
+
+    The first AI service that answers wins, as it does for one listing at a time. A
+    service that cannot answer for several listings at once is asked about one listing at
+    a time, which is what it has always done.
+    """
+    for name, agent in tenant.agents(item_config, marketplace_config):
+        try:
+            found = await agent.call(
+                agent.instance.evaluate_batch,
+                listings,
+                item_config,
+                marketplace_config,
+                tenant.store,
+                tenant.counter,
+            )
+        except Exception as e:
+            tenant.logger.error(
+                f"""{hilight("[AI-Error]", "fail")} Failed to get an answer from {name}: {e}"""
+            )
+            continue
+        if found:
+            return found
+    return {}
+
+
 def threshold(item_config: ItemConfig, marketplace_config: MarketplaceConfig, first: bool) -> int:
     """The lowest rating notified: the item's first ``rating`` on its first search, then its last."""
     values = resolve_option("rating", item_config, marketplace_config)
@@ -906,6 +1057,7 @@ STAGES: Dict[str, StageFunction] = {
     "details": details,
     "full": full,
     "evaluate": evaluate,
+    "evaluate_batch": evaluate_batch,
     "decide": decide,
     "notify": notify,
     "digest": digest,

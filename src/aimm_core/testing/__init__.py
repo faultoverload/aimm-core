@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from logging import Logger
 from typing import Any, ClassVar, Dict, List, Sequence, Tuple, Type
 
-from ..ai import AIBackend, AIConfig, ListingImage, supported_ai_backends
+from ..ai import BATCH_SYSTEM, AIBackend, AIConfig, ListingImage, supported_ai_backends
 from ..channels import supported_channels
 from ..listing import Listing
 from ..marketplaces import supported_marketplaces
@@ -202,6 +202,7 @@ class DemoAI(AIBackend):
     config_class = DemoAIConfig
     default_model = "demo-model"
     multiple_images = True
+    supports_batch = True
 
     def __init__(self: "DemoAI", config: AIConfig, logger: Logger | None = None) -> None:
         super().__init__(config, logger)
@@ -212,11 +213,23 @@ class DemoAI(AIBackend):
         # each request: system, prompt, image, timeout, further images
         self.requests: List[Dict[str, Any]] = []
         self.connects = 0
+        # the rules a batched evaluation is told, and the ids the batch holds
+        self.batch_rules = ""
+        self.batch_ids: List[str] = []
+        # the answer a batched request gets, and what it is said to have used
+        self.batch_answer: str = ""
+        self.batch_usage: Tuple[int, int] | None = None
+        # every batched request: the prompt, and the listings it was about
+        self.batch_requests: List[Dict[str, Any]] = []
 
     def connect(self: "DemoAI") -> None:
         if self.client is None:
             self.client = object()
             self.connects += 1
+
+    def get_batch_rules(self: "DemoAI") -> str:
+        """The rules a batched evaluation is told: what this service says they are."""
+        return self.batch_rules
 
     def complete(
         self: "DemoAI",
@@ -235,10 +248,29 @@ class DemoAI(AIBackend):
                 "images": list(images),
             }
         )
+        if system == BATCH_SYSTEM and self.batch_answer:
+            # a batched request is answered by the batch's answer, not the usual one
+            return self.batch_answer
         answer = self.answers.pop(0) if self.answers else self.default_answer
         if isinstance(answer, Exception):
             raise answer
         return answer
+
+    def ask_batch(self: "DemoAI", listings: Sequence[Listing], item_config: Any) -> str:
+        """The answer about several listings at once: one request, ``batch_answer``.
+
+        The request is recorded, and the answer is what ``complete`` gives, so a test
+        that changes ``complete`` still answers the batch.
+        """
+        self.batch_requests.append(
+            {
+                "prompt": self.get_batch_prompt(listings, item_config),
+                "ids": [listing.id for listing in listings],
+            }
+        )
+        if self.batch_usage is not None:
+            self.last_usage = self.batch_usage
+        return self.complete(BATCH_SYSTEM, self.batch_requests[-1]["prompt"])
 
 
 @dataclass

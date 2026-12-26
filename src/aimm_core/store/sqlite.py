@@ -80,6 +80,15 @@ CREATE TABLE IF NOT EXISTS state (
     value TEXT NOT NULL,
     PRIMARY KEY (tenant, key)
 );
+CREATE TABLE IF NOT EXISTS runs (
+    tenant TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    started_at REAL NOT NULL DEFAULT 0,
+    finished_at REAL NOT NULL DEFAULT 0,
+    record TEXT NOT NULL,
+    PRIMARY KEY (tenant, run_id)
+);
+CREATE INDEX IF NOT EXISTS runs_started ON runs (tenant, started_at);
 """
 
 # the columns of a queue entry, in QueueEntry's terms
@@ -425,6 +434,33 @@ class SqliteStore(Store):
             entry.state = CLAIMED
             return entry
 
+    def claim_many(
+        self: "SqliteStore",
+        queue: str,
+        *,
+        limit: int,
+        lease: float,
+        tenant: str | None = None,
+    ) -> List[QueueEntry]:
+        now = self.clock()
+        where, params = _where([("queue = ?", queue), ("tenant = ?", tenant)])
+        with self._lock:
+            rows = self._all(
+                f"SELECT {_QUEUE_COLUMNS} FROM queue{where} AND {self._claimable()} "
+                f"{_QUEUE_ORDER} LIMIT ?",
+                [*params, now, now, max(0, int(limit))],
+            )
+            if not rows:
+                return []
+            entries = [_entry(row) for row in rows]
+            for entry in entries:
+                self._execute(
+                    f"UPDATE queue SET state = '{CLAIMED}', lease_until = ? WHERE id = ?",
+                    (now + lease, entry.id),
+                )
+                entry.state = CLAIMED
+            return entries
+
     def finish(self: "SqliteStore", entry_id: int) -> None:
         self._execute("DELETE FROM queue WHERE id = ?", (entry_id,))
 
@@ -525,6 +561,34 @@ class SqliteStore(Store):
     def schedule_delete(self: "SqliteStore", tenant: str, timer: str | None = None) -> None:
         where, params = _where([("tenant = ?", tenant), ("timer = ?", timer)])
         self._execute(f"DELETE FROM schedule{where}", params)
+
+    # --- runs ---------------------------------------------------------------------------------
+
+    def run_get(self: "SqliteStore", tenant: str, run_id: str) -> Dict[str, Any] | None:
+        rows = self._all(
+            "SELECT record FROM runs WHERE tenant = ? AND run_id = ?", (tenant, run_id)
+        )
+        return loads(rows[0][0]) if rows else None
+
+    def run_put(self: "SqliteStore", tenant: str, run_id: str, record: Mapping[str, Any]) -> None:
+        self._execute(
+            "INSERT OR REPLACE INTO runs (tenant, run_id, started_at, finished_at, record) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                tenant,
+                run_id,
+                float(record.get("started_at") or 0),
+                float(record.get("finished_at") or 0),
+                dumps(dict(record)),
+            ),
+        )
+
+    def run_list(self: "SqliteStore", tenant: str) -> List[Dict[str, Any]]:
+        rows = self._all(
+            "SELECT record FROM runs WHERE tenant = ? ORDER BY started_at DESC, rowid DESC",
+            (tenant,),
+        )
+        return [loads(row[0]) for row in rows]
 
     # --- state --------------------------------------------------------------------------------
 

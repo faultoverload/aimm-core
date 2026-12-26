@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, fields
 from enum import Enum
 from logging import Logger
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping
 
 import parsedatetime  # type: ignore
 from pyparsing import (
@@ -82,6 +82,11 @@ class CounterItem(Enum):
     NEW_AI_QUERY = "New AI Queries"
     FAILED_AI_QUERY = "Failed AI Queries"
     NOTIFICATIONS_SENT = "Notifications sent"
+    # what the AI was told and what it answered, in tokens (the provider's own count)
+    AI_INPUT_TOKENS = "AI input tokens"
+    AI_OUTPUT_TOKENS = "AI output tokens"
+    # what the tokens cost, in US dollars
+    AI_COST_USD = "AI cost USD"
 
 
 class Currency(Enum):
@@ -133,7 +138,15 @@ class Currency(Enum):
 # how long the per-minute counters of the daily digest are kept
 DAILY_COUNTER_EXPIRE = 8 * 24 * 60 * 60
 # the counters the daily digest uses, also kept per minute
-DAILY_COUNTERS = (CounterItem.SEARCH_PERFORMED,)
+DAILY_COUNTERS = (
+    CounterItem.SEARCH_PERFORMED,
+    # the token and cost counters are kept per minute too: a daily budget is read from them
+    CounterItem.AI_INPUT_TOKENS,
+    CounterItem.AI_OUTPUT_TOKENS,
+    CounterItem.AI_COST_USD,
+)
+# a cost is counted in millionths of a dollar: the smallest unit that keeps a price
+COST_UNITS_PER_DOLLAR = 1000000
 
 
 def counter_minute(when: float | None = None) -> int:
@@ -177,6 +190,60 @@ class Counter:
             tag=CacheType.COUNTERS_DAILY.value,
         )
 
+    def add_cost(
+        self: "Counter", counter_key: CounterItem, item_name: str, amount: float
+    ) -> float:
+        """Add what the AI cost, in dollars; the total so far.
+
+        A counter holds a whole number, so the cost is kept in the smallest unit that fits
+        it: a millionth of a dollar (0.000001 USD). Rounding a price down to a whole
+        dollar would lose the whole point of counting it.
+
+        The counter itself holds these units; ``cost`` and ``cost_since`` give dollars.
+        """
+        units = round(amount * COST_UNITS_PER_DOLLAR)
+        total = self.store.incr(
+            (CacheType.COUNTERS.value, counter_key.value, item_name),
+            units,
+            tag=CacheType.COUNTERS.value,
+        )
+        if counter_key in DAILY_COUNTERS:
+            # the same cost for this minute, for the daily budget; incr keeps the expiry
+            self.store.incr(
+                (
+                    CacheType.COUNTERS_DAILY.value,
+                    counter_minute(self.store.now()),
+                    counter_key.value,
+                    item_name,
+                ),
+                units,
+                expire=DAILY_COUNTER_EXPIRE,
+                tag=CacheType.COUNTERS_DAILY.value,
+            )
+        return total / COST_UNITS_PER_DOLLAR
+
+    def cost(self: "Counter", counter_key: CounterItem, item_name: str) -> float:
+        """What a cost counter holds so far, in dollars."""
+        value = self.store.get((CacheType.COUNTERS.value, counter_key.value, item_name))
+        if not isinstance(value, int):
+            return 0.0
+        return value / COST_UNITS_PER_DOLLAR
+
+    def cost_since(
+        self: "Counter",
+        counter_key: CounterItem,
+        since: float,
+        until: float | None = None,
+    ) -> float:
+        """What a cost counter holds between two times, in dollars."""
+        counts = self.since(since, until)
+        total = 0
+        for item in counts.values():
+            value = item.get(counter_key.value)
+            if isinstance(value, int):
+                total += value
+        return total / COST_UNITS_PER_DOLLAR
+
     def since(
         self: "Counter", since: float, until: float | None = None
     ) -> Dict[str, Dict[str, int]]:
@@ -202,6 +269,76 @@ class Counter:
             item = counts.setdefault(key[3], {})
             item[key[2]] = item.get(key[2], 0) + value
         return counts
+
+
+@dataclass
+class RunCounters:
+    """What one run of a hunt cost and saw: its own counters, not the tenant's.
+
+    The tenant's counters add up over days; a run's counters are about one search: how
+    many listings it saw, how many were new, how many were filtered out, how many calls
+    the AI was given, what those calls used and what they cost. The engine writes them
+    with the run, so that a run can be read on its own.
+    """
+
+    # the listings the run saw, and how many of them were new
+    listings_seen: int = 0
+    listings_new: int = 0
+    listings_filtered: int = 0
+    # the calls the AI was given
+    ai_calls: int = 0
+    # the tokens those calls used, as the provider counted them
+    tokens_in: int = 0
+    tokens_out: int = 0
+    # what the tokens cost, in dollars
+    cost_usd: float = 0.0
+
+    def add_usage(self, tokens_in: int, tokens_out: int) -> None:
+        """Add what one call to the AI used."""
+        self.ai_calls += 1
+        self.tokens_in += int(tokens_in or 0)
+        self.tokens_out += int(tokens_out or 0)
+
+    def add_cost(self, amount: float) -> None:
+        """Add what one call to the AI cost, in dollars."""
+        self.cost_usd += float(amount or 0.0)
+
+    def add_listings(self, seen: int = 0, new: int = 0, filtered: int = 0) -> None:
+        """Add the listings of a run: seen, new and filtered out."""
+        self.listings_seen += int(seen or 0)
+        self.listings_new += int(new or 0)
+        self.listings_filtered += int(filtered or 0)
+
+    def to_dict(self) -> Dict[str, Any]:
+        """The counters as they are written to the store."""
+        return {
+            "listings_seen": self.listings_seen,
+            "listings_new": self.listings_new,
+            "listings_filtered": self.listings_filtered,
+            "ai_calls": self.ai_calls,
+            "tokens_in": self.tokens_in,
+            "tokens_out": self.tokens_out,
+            "cost_usd": self.cost_usd,
+        }
+
+    @classmethod
+    def from_dict(cls: type["RunCounters"], value: Mapping[str, Any]) -> "RunCounters":
+        """Counters read from the store, tolerating missing or extra keys."""
+
+        def number(name: str) -> int:
+            found = value.get(name)
+            return int(found) if isinstance(found, (int, float)) else 0
+
+        cost = value.get("cost_usd")
+        return cls(
+            listings_seen=number("listings_seen"),
+            listings_new=number("listings_new"),
+            listings_filtered=number("listings_filtered"),
+            ai_calls=number("ai_calls"),
+            tokens_in=number("tokens_in"),
+            tokens_out=number("tokens_out"),
+            cost_usd=float(cost) if isinstance(cost, (int, float)) else 0.0,
+        )
 
 
 def hash_dict(obj: Dict[str, Any]) -> str:

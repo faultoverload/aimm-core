@@ -320,6 +320,22 @@ class Store(Provider):
         """
         raise NotImplementedError
 
+    def claim_many(
+        self: "Store",
+        queue: str,
+        *,
+        limit: int,
+        lease: float,
+        tenant: str | None = None,
+    ) -> List[QueueEntry]:
+        """Take up to ``limit`` claimable jobs of a queue (of a tenant), oldest first.
+
+        The jobs are claimed together, so that another caller never gets one of them while
+        their lease lasts. Fewer than ``limit`` jobs are returned when there are not that
+        many.
+        """
+        raise NotImplementedError
+
     def finish(self: "Store", entry_id: int) -> None:
         """Remove a job that is done."""
         raise NotImplementedError
@@ -386,6 +402,24 @@ class Store(Provider):
 
     def schedule_delete(self: "Store", tenant: str, timer: str | None = None) -> None:
         """Forget a timer, or every timer of a tenant."""
+        raise NotImplementedError
+
+    # --- runs ---------------------------------------------------------------------------------
+
+    def run_get(self: "Store", tenant: str, run_id: str) -> Dict[str, Any] | None:
+        """What one run of a tenant cost and saw, or None if there is no such run.
+
+        The run holds at least ``run_id`` and the counters of the run (see
+        ``utils.RunCounters``).
+        """
+        raise NotImplementedError
+
+    def run_put(self: "Store", tenant: str, run_id: str, record: Mapping[str, Any]) -> None:
+        """Save a run, replacing an earlier one with the same id."""
+        raise NotImplementedError
+
+    def run_list(self: "Store", tenant: str) -> List[Dict[str, Any]]:
+        """The runs of a tenant, newest first."""
         raise NotImplementedError
 
     # --- state --------------------------------------------------------------------------------
@@ -478,6 +512,20 @@ class StoreScope:
 
     def evaluation_delete(self: "StoreScope", **conditions: Any) -> int:
         return self.store.evaluation_delete(self.tenant, **conditions)
+
+    # --- runs ---------------------------------------------------------------------------------
+
+    def run_get(self: "StoreScope", run_id: str) -> Dict[str, Any] | None:
+        """What one run of the tenant cost and saw, or None if there is no such run."""
+        return self.store.run_get(self.tenant, run_id)
+
+    def run_put(self: "StoreScope", run_id: str, record: Mapping[str, Any]) -> None:
+        """Save a run of the tenant, replacing an earlier one with the same id."""
+        self.store.run_put(self.tenant, run_id, record)
+
+    def run_list(self: "StoreScope") -> List[Dict[str, Any]]:
+        """The runs of the tenant, newest first."""
+        return self.store.run_list(self.tenant)
 
     # --- state --------------------------------------------------------------------------------
 

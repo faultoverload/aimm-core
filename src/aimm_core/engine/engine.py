@@ -79,6 +79,9 @@ DEFAULT_CONCURRENCY: Dict[str, int] = {
     "details": 4,
     "full": 4,
     "evaluate": 4,
+    # one worker: a batch is claimed as a whole, and a second worker would only take
+    # the batch of another tenant
+    "evaluate_batch": 1,
     "decide": 2,
     "notify": 2,
     "digest": 1,
