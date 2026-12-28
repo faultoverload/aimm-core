@@ -32,19 +32,37 @@ model = "deepseek-v4-pro"
 api_key_var = "OPENCODE_GO_API_KEY"
 batch_mode = "batched"
 batch_size = 10
+supports_batch = true
 ```
 
 | Option | Default | What it is |
 | --- | --- | --- |
 | `batch_mode` | `per_listing` | `batched` asks about several listings at once; `per_listing` asks about one, as aimm always did |
 | `batch_size` | `10` | how many listings one batch may hold; at most 50, whatever the config says |
+| `supports_batch` | the backend's own answer | whether this service can answer for several listings at once |
 | `cost_per_1k_input` | none | what 1,000 input tokens cost, in dollars |
 | `cost_per_1k_output` | none | what 1,000 output tokens cost, in dollars |
 
 `batch_mode = "per_listing"` is the default, so **a config that says nothing keeps working
-exactly as it did**. A section must also say it can answer a batch at all: the backend has
-`supports_batch = True` (the OpenAI-compatible backend does) and the section asks for
-`batched`. Without both, the listings are rated one by one.
+exactly as it did**. A section must also say it can answer a batch at all: the service
+must be able to take a batch, and the section must ask for one.
+
+### The service must be able to take a batch
+
+Whether a service can answer for several listings at once is the backend's answer: a
+backend sets `supports_batch = True` when it can. A backend that does not is asked about
+one listing at a time, and everything still works.
+
+The hunt's AI is the OpenCode Go endpoint, reached through the OpenAI-compatible backend
+of the upstream `aimm-openai` package. That package is not this fork's to change, and it
+answers one listing at a time. So the **section answers for its backend**:
+`supports_batch = true` says that this service can take a batch, whatever the backend's
+own answer is. Without the option the backend's answer stands, and no other user's
+config changes.
+
+This is a seam, not a duplication: the batch contract (the prompt, the verdicts, the
+reading of the answer) is the core's, and the rules that make a verdict (the rubric) are
+the product's.
 
 The key is read from the environment, never from the config file and never from git. The
 section names the variable it is read from (`api_key_var`); the engine reads it when the
@@ -191,3 +209,18 @@ the column is a free text column, so a state needs no migration, and the list in
 
 Like the runs, the `source_health` table is the product schema's; the engine writes it
 through `SourceHealthWriter`.
+
+### Who writes the health of a source
+
+The **engine**, in the search stage: a source that is read without an error is `ok`, and
+a page that fails says which state the source is in.
+
+A collector says which state it is in **by the error it raises**: the error names a
+`state` (`login_required`, `markup_changed`, `blocked`, `disabled`, `rate_limited`,
+`network_error`). This is the collectors' own convention
+(`auction_core.errors.CollectorError.state`), so the engine reads it without the
+collectors' package being installed. An error that names no state is a **bug**, and a bug
+leaves the source `degraded` — it does not name a state of its own.
+
+The write is best effort: a source whose health cannot be written (a store without the
+product tables) never breaks a search. The search goes on and simply keeps no history.

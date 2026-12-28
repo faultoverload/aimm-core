@@ -271,6 +271,12 @@ class AIConfig(BaseConfig):
     # "per_listing" (the default) asks about one listing at a time; "batched" asks about
     # several at once, which sends the rubric once instead of once per listing
     batch_mode: str = "per_listing"
+    # whether this service can answer for several listings at once. None (the default)
+    # leaves the question to the backend: the backend says yes or no by its own
+    # ``supports_batch``. True or False answers it for the backend, which a section of
+    # an upstream package cannot change: aimm-core does not own the OpenAI-compatible
+    # backend, so the hunt says that its section can take a batch.
+    supports_batch: bool | None = None
     # what a 1,000 input tokens cost, in dollars; and the output ones. Without them the
     # cost of a call is not known (the tokens are still counted).
     cost_per_1k_input: float | None = None
@@ -368,6 +374,14 @@ class AIConfig(BaseConfig):
                 + "."
             )
         self.batch_mode = mode
+
+    def handle_supports_batch(self: "AIConfig") -> None:
+        if self.supports_batch is None:
+            return
+        if not isinstance(self.supports_batch, bool):
+            raise ValueError(
+                f"AI service {hilight(self.name)} supports_batch must be true or false."
+            )
 
     def handle_cost_per_1k_input(self: "AIConfig") -> None:
         self._check_price("cost_per_1k_input")
@@ -917,6 +931,19 @@ class AIBackend(Provider, Generic[TAIConfig]):
         """How many listings one batched evaluation may hold."""
         return getattr(self.config, "batch_size", DEFAULT_BATCH_SIZE) or DEFAULT_BATCH_SIZE
 
+    def can_batch(self: "AIBackend") -> bool:
+        """Whether this service can answer for several listings at once.
+
+        The section answers for its backend when it says so: a section of an upstream
+        package cannot change that package's own answer, and the hunt needs the rubric
+        to be sent once for a whole batch. Without the section's answer, the backend's
+        own ``supports_batch`` stands.
+        """
+        said = getattr(self.config, "supports_batch", None)
+        if isinstance(said, bool):
+            return said
+        return bool(self.supports_batch)
+
     def get_batch_rules(self: "AIBackend") -> str:
         """What a verdict means, as the rules are told to the model.
 
@@ -995,7 +1022,7 @@ class AIBackend(Provider, Generic[TAIConfig]):
         verdicts: Dict[str, BatchVerdict] = {}
         if not listings:
             return verdicts
-        if self.supports_batch and self.config.batch_mode == "batched":
+        if self.can_batch() and self.config.batch_mode == "batched":
             self._evaluate_in_batches(
                 listings, item_config, marketplace_config, store, counter, verdicts
             )

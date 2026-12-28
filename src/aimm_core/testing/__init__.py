@@ -18,7 +18,7 @@ import copy
 import re
 from dataclasses import dataclass
 from logging import Logger
-from typing import Any, ClassVar, Dict, List, Sequence, Tuple, Type
+from typing import Any, ClassVar, Dict, List, Optional, Sequence, Tuple, Type
 
 from ..ai import BATCH_SYSTEM, AIBackend, AIConfig, ListingImage, supported_ai_backends
 from ..channels import supported_channels
@@ -115,6 +115,8 @@ class DemoMarketplace(Marketplace[DemoMarketplaceConfig, DemoItemConfig]):
         self.details: Dict[str, Listing] = {}
         self.sellers: Dict[str, Seller] = {}
         self.calls: List[str] = []
+        # an error a search raises, for a test of a source that misbehaves
+        self.search_error: Optional[Exception] = None
 
     @classmethod
     def get_config(cls: Type["DemoMarketplace"], **kwargs: Any) -> DemoMarketplaceConfig:
@@ -140,6 +142,8 @@ class DemoMarketplace(Marketplace[DemoMarketplaceConfig, DemoItemConfig]):
 
     def read_search_page(self: "DemoMarketplace", search: SearchPage) -> List[Listing]:
         self.calls.append(f"search {search.phrase}")
+        if self.search_error is not None:
+            raise self.search_error
         return copy.deepcopy(self.results.get(search.phrase, []))
 
     def get_listing_details(

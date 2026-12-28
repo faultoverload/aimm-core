@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Iterable, List
 from ..ai import AIResponse
 from ..batch import INTEREST, MAYBE, SKIP, BatchVerdict
 from ..digest import pending_digest_windows, send_due_digest
+from ..estate_hunter.records import SourceHealthState
 from ..estate_hunter.retention import clean_store
 from ..evaluations import (
     ENDED,
@@ -336,6 +337,9 @@ async def search(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
     found = set()
     # the run of this search: what it saw and what it costs
     run_of(engine, tenant, entry).start(source_id=market_type, search_id=marketplace_config.name)
+    # the health of the source: it starts as working, and a page that fails says why
+    _source_health(engine, tenant).source_ok(market_type)
+    failed = False
     for page in await handle.call(pages):
         if engine.is_paused(tenant):
             return
@@ -350,6 +354,12 @@ async def search(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
             tenant.logger.error(
                 f"""{hilight("[Search]", "fail")} Failed to search {page.phrase} from {page.city}: {e}"""
             )
+            # the source says what state it is in by the error it raises; anything else
+            # is a bug, and a bug leaves the source degraded
+            _source_health(engine, tenant).source_failed(
+                market_type, _health_state_of(e), message=str(e)
+            )
+            failed = True
             continue
         if not listings:
             tenant.logger.warning(
@@ -367,10 +377,55 @@ async def search(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
             engine.enqueue(
                 "seen", tenant, _listing_job(entry, listing, first=count == 0), run=entry.run
             )
+    if not failed:
+        # every page was read: the source works
+        _source_health(engine, tenant).source_ok(market_type)
     # the run of this search: the listings it saw, and whether it found anything new
     run_of(engine, tenant, entry).add_listings(seen=len(found))
     # a search that queued nothing is over; one that queued work is over when that work is
     _finish_run_if_done(engine, tenant, entry)
+
+
+def _source_health(engine: "Engine", tenant: "Tenant") -> Any:
+    """The records of the engine, or a stand-in that writes nothing.
+
+    A store without the product tables has no records; the search goes on and simply
+    keeps no health.
+    """
+    records = engine.records
+    if records is None:
+        return _NO_RECORDS
+    return records
+
+
+class _NoRecords:
+    """The records of a store that has none: every write is a no-op."""
+
+    def source_ok(self, source_id: str, **kwargs: Any) -> None:
+        """The source worked (nothing to write)."""
+
+    def source_failed(self, source_id: str, *args: Any, **kwargs: Any) -> None:
+        """The source did not work (nothing to write)."""
+
+    def source_disabled(self, source_id: str, **kwargs: Any) -> None:
+        """The source is switched off (nothing to write)."""
+
+
+_NO_RECORDS = _NoRecords()
+
+
+def _health_state_of(error: Exception) -> str:
+    """The health state an error means.
+
+    A collector says which state it is in by the error it raises: the error names a
+    ``state`` (``login_required``, ``markup_changed``, ``blocked``, ``disabled``,
+    ``rate_limited``, ``network_error``). An error that names no state is a bug, and a
+    bug leaves the source degraded.
+    """
+    state = getattr(error, "state", None)
+    if isinstance(state, str) and SourceHealthState.is_valid(state):
+        return state
+    return SourceHealthState.DEGRADED
 
 
 def reconsider(
@@ -741,18 +796,34 @@ def _batched(tenant: "Tenant", entry: QueueEntry) -> bool:
 
     The AI service that answers says so: it has to support batches, and its section has
     to ask for them. Without that, the listings are rated one by one.
+
+    Whether the service supports batches is the backend's own answer, unless the section
+    answers for it (``supports_batch`` in the ``[ai.*]`` section): a section of an
+    upstream package cannot change that package, and the hunt says so itself.
     """
     target = tenant.target(entry.payload.get("item", ""), entry.payload.get("marketplace", ""))
     if target is None:
         return False
     item_config, marketplace_config, _ = target
     for _, agent in tenant.agents(item_config, marketplace_config):
-        if not getattr(agent.instance, "supports_batch", False):
+        if not _can_batch(agent.instance):
             continue
         mode = getattr(getattr(agent.instance, "config", None), "batch_mode", "per_listing")
         if mode == "batched":
             return True
     return False
+
+
+def _can_batch(instance: Any) -> bool:
+    """Whether an AI service can answer for several listings at once.
+
+    The backend's own method answers, when it has one; a backend of an older aimm-core
+    has not, and then the class attribute is the answer.
+    """
+    can_batch = getattr(instance, "can_batch", None)
+    if callable(can_batch):
+        return bool(can_batch())
+    return bool(getattr(instance, "supports_batch", False))
 
 
 def _batch_groups(tenant: "Tenant", entries: List[QueueEntry]) -> List[List[QueueEntry]]:

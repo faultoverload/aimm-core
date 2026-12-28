@@ -48,6 +48,7 @@ model = "deepseek-v4-pro"
 api_key_var = "OPENCODE_GO_API_KEY"
 batch_mode = "batched"
 batch_size = 10
+supports_batch = true
 """
 
 
@@ -109,6 +110,14 @@ class TestOpenCodeGoSection:
         section = cfg.ai["opencode"]
         assert section.batch_mode == "batched"
         assert section.batch_size == 10
+
+    def test_the_section_says_the_service_can_take_a_batch(
+        self, config_file: Path, openai_provider: None
+    ) -> None:
+        # the OpenAI-compatible backend is an upstream package: it answers one listing at
+        # a time, and the fork cannot change it. The section says it can take a batch.
+        cfg = Config([config_file])
+        assert cfg.ai["opencode"].supports_batch is True
 
     def test_the_default_batch_size_is_ten(self) -> None:
         assert DEFAULT_BATCH_SIZE == 10
