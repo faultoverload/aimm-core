@@ -18,11 +18,12 @@ history. The pipeline therefore treats the records as optional everywhere.
 from __future__ import annotations
 
 from logging import Logger
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from ..estate_hunter.records import RunRecorder, SourceHealthState, SourceHealthWriter
 from ..estate_hunter.repository import Repository
 from ..utils import RunCounters
+from .products import ProductWriter
 
 __all__ = [
     "EngineRecords",
@@ -37,6 +38,8 @@ class EngineRecords:
         self.repository = repository
         self.runs = RunRecorder(repository)
         self.health = SourceHealthWriter(repository)
+        # the listings the engine sees and the verdicts it reaches
+        self.products = ProductWriter(repository, logger)
         # where a write that failed is said: a broken history is worth knowing about,
         # but it is never worth breaking a search over
         self.logger = logger
@@ -130,6 +133,37 @@ class EngineRecords:
         except Exception as error:
             self._failed("end of a run", error)
             return None
+
+    def close_interrupted_runs(self, has_work: Callable[[Dict[str, Any]], bool]) -> int:
+        """Close the runs a process that died left ``running``; the number closed.
+
+        A run is only over when its search has no more work. A run that still has jobs in
+        the queue (``has_work``) is being continued by this process, and it is left alone.
+        The rest were cut off by a restart: they end as ``interrupted``, keeping the
+        counters they had.
+        """
+        closed = 0
+        try:
+            for run in self.runs.list(status="running"):
+                if has_work(run):
+                    continue
+                self.runs.repository.finish_run(
+                    int(run["id"]),
+                    status="interrupted",
+                    listings_seen=int(run["listings_seen"]),
+                    listings_new=int(run["listings_new"]),
+                    listings_filtered=int(run["listings_filtered"]),
+                    ai_calls=int(run["ai_calls"]),
+                    tokens_in=int(run["tokens_in"]),
+                    tokens_out=int(run["tokens_out"]),
+                    cost_usd=float(run["cost_usd"]),
+                    error_kind="interrupted",
+                    error_detail="the engine stopped before the search was over",
+                )
+                closed += 1
+        except Exception as error:
+            self._failed("interrupted runs", error)
+        return closed
 
     def list_runs(self, **conditions: Any) -> List[Dict[str, Any]]:
         """The runs, newest first."""
