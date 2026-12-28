@@ -50,6 +50,7 @@ from .evaluations import (
     EvaluationRecord,
     iter_evaluations,
 )
+from .listing import url_identity
 from .utils import Counter, CounterItem, hilight
 
 if TYPE_CHECKING:
@@ -185,7 +186,7 @@ def _digest_listing(record: EvaluationRecord, separate: bool = False) -> DigestL
     return DigestListing(
         title=record.title,
         price=price,
-        url=record.url.split("?")[0],
+        url=url_identity(record.marketplace, record.url),
         location=record.location,
         item=record.item,
         time=record.time,

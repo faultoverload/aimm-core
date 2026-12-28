@@ -37,6 +37,23 @@ def _number(value: Any) -> float | None:
     return float(value)
 
 
+def url_identity(market_type: str, url: str) -> str:
+    """The URL as the key of a listing of that marketplace.
+
+    A listing's key is its URL without the query: the same page found through different
+    searches is the same listing. A marketplace whose listing identity lives in the query
+    (PublicSurplus: ``/sms/auction/view?auc=4151430``) says so with
+    ``url_identity_in_query``, and its URL keeps the query, because two listings of such
+    a site share the path.
+    """
+    from .marketplaces import supported_marketplaces
+
+    cls = supported_marketplaces.get(market_type)
+    if cls is not None and getattr(cls, "url_identity_in_query", False):
+        return url
+    return url.split("?")[0]
+
+
 @dataclass
 class Listing:
     marketplace: str
@@ -102,7 +119,7 @@ class Listing:
         # without the url (which differs between search pages) and the image
         return hash_dict(
             {
-                x: (y.split("?")[0] if x == "post_url" else y)
+                x: (url_identity(self.marketplace, y) if x == "post_url" else y)
                 for x, y in asdict(self).items()
                 if x
                 not in (
@@ -119,9 +136,13 @@ class Listing:
         )
 
     @classmethod
-    def cache_key(cls: Type["Listing"], post_url: str) -> Tuple[str, str]:
-        """The key of a listing's details in the store: its URL without the query."""
-        return (CacheType.LISTING_DETAILS.value, post_url.split("?")[0])
+    def cache_key(cls: Type["Listing"], post_url: str, market_type: str = "") -> Tuple[str, str]:
+        """The key of a listing's details in the store: its URL without the query.
+
+        A marketplace whose listing identity lives in the query (PublicSurplus) keeps it:
+        two listings of such a site share the path, and their details are not the same.
+        """
+        return (CacheType.LISTING_DETAILS.value, url_identity(market_type, post_url))
 
     @classmethod
     def from_cache(
@@ -129,6 +150,7 @@ class Listing:
         post_url: str,
         store: "StoreScope | None",
         max_age: float | None = None,
+        market_type: str = "",
     ) -> Optional["Listing"]:
         """The cached details of a listing, or None (none, older than ``max_age`` seconds).
 
@@ -137,7 +159,7 @@ class Listing:
         """
         if store is None:
             return None
-        value = store.get(cls.cache_key(post_url))
+        value = store.get(cls.cache_key(post_url, market_type))
         if not isinstance(value, dict):
             return None
         cached_at = value.pop(CACHED_AT, None)
@@ -152,10 +174,12 @@ class Listing:
             return None
 
     @classmethod
-    def forget(cls: Type["Listing"], post_url: str, store: "StoreScope | None") -> None:
+    def forget(
+        cls: Type["Listing"], post_url: str, store: "StoreScope | None", market_type: str = ""
+    ) -> None:
         """Drop the cached details, so that the page is read again."""
         if store is not None:
-            store.delete(cls.cache_key(post_url))
+            store.delete(cls.cache_key(post_url, market_type))
 
     def to_cache(
         self: "Listing",
@@ -167,7 +191,7 @@ class Listing:
         if store is None:
             return
         store.set(
-            self.cache_key(post_url),
+            self.cache_key(post_url, self.marketplace),
             {**asdict(self), CACHED_AT: store.now()},
             expire=expire,
             tag=CacheType.LISTING_DETAILS.value,

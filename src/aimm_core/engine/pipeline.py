@@ -53,7 +53,7 @@ from ..evaluations import (
     record_seen,
     update_evaluation,
 )
-from ..listing import Listing
+from ..listing import Listing, url_identity
 from ..marketplaces import supported_marketplaces
 from ..marketplaces.base import (
     AI_FAILURE_NOTIFY_NONE,
@@ -127,8 +127,12 @@ def policy_of(market_type: str) -> DataPolicy:
     return cls.data_policy() if cls is not None else DataPolicy()
 
 
-def clean_url(url: str) -> str:
-    return url.split("?")[0]
+def clean_url(url: str, market_type: str = "") -> str:
+    """The URL as the key of a listing.
+
+    Without the query, unless the marketplace says its listing identity lives there.
+    """
+    return url_identity(market_type, url)
 
 
 # --- plugin calls the tenants share --------------------------------------------------------------
@@ -213,7 +217,9 @@ async def listing_details(
     older than its ``max_age``.
     """
     policy = policy_of(market_type)
-    cached = Listing.from_cache(listing.post_url, engine.store.shared, max_age=policy.max_age)
+    cached = Listing.from_cache(
+        listing.post_url, engine.store.shared, max_age=policy.max_age, market_type=market_type
+    )
     if cached is not None:
         return cached, True
     instance: Marketplace = handle.instance
@@ -234,7 +240,7 @@ async def listing_details(
         return details, from_cache
 
     details, from_cache = await _shared_call(
-        engine, ("details", market_type, clean_url(listing.post_url)), make
+        engine, ("details", market_type, clean_url(listing.post_url, market_type)), make
     )
     return Listing(**asdict(details)), from_cache
 
@@ -348,7 +354,7 @@ async def search(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
         tenant.counter.increment(CounterItem.SEARCH_PERFORMED, item_config.name)
         for listing in listings:
             # a listing may show up for several phrases and places
-            url = clean_url(listing.post_url)
+            url = clean_url(listing.post_url, market_type)
             if url in found:
                 continue
             found.add(url)
@@ -885,7 +891,7 @@ async def clean(engine: "Engine", tenant: "Tenant | None", entry: QueueEntry) ->
                     listing_id=str(record["id"]),
                     item=str(record["item"]),
                 )
-                store.shared.delete(Listing.cache_key(str(record.get("url") or "")))
+                store.shared.delete(Listing.cache_key(str(record.get("url") or ""), market_type))
     if removed:
         engine.logger.debug(f"""{hilight("[Clean]", "succ")} Removed {removed} stored entries.""")
 
@@ -960,7 +966,7 @@ async def check_listing(
     item_config, marketplace_config, handle = target
     market_type = str(marketplace_config.market_type)
     if refresh:
-        Listing.forget(url, engine.store.shared)
+        Listing.forget(url, engine.store.shared, market_type)
     seed = Listing(
         marketplace=market_type,
         name=item,

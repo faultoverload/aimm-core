@@ -20,7 +20,7 @@ from ..digest import (
     render_full_digest,
     split_quiet,
 )
-from ..listing import Listing
+from ..listing import Listing, url_identity
 from ..notification import NotificationStatus
 from ..seller import seller_status
 from .images import MAX_IMAGE_BYTES, SAMPLE_IMAGE, fetch_image, resize_image_data
@@ -139,7 +139,7 @@ def email_text(
             + (f"[{rating.conclusion} ({rating.score})] " if rated else "")
             + listing.title,
             f"{listing.price}, {listing.location}",
-            listing.post_url.split("?")[0],
+            url_identity(listing.marketplace, listing.post_url),
             f"Seller: {seller_status(listing.seller_info)}",
         ]
         if rated:

@@ -734,6 +734,10 @@ class Marketplace(Provider, Generic[TMarketplaceConfig, TItemConfig]):
     # the seconds of random extra wait added to the crawl delay, so that the requests of
     # one host are spread out instead of all released at the same moment
     jitter: ClassVar[float] = 0.0
+    # whether a listing's identity lives in the URL's query string. Some sites put it
+    # there (PublicSurplus: /sms/auction/view?auc=4151430), so two listings of one such
+    # site share the path; the query is then part of the listing's key and is kept.
+    url_identity_in_query: ClassVar[bool] = False
     # how aimm names the marketplace to users and to the AI ("eBay")
     display_name: ClassVar[str] = ""
     # how the marketplace is offered for a new section
