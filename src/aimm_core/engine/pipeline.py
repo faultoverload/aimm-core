@@ -55,7 +55,7 @@ from ..evaluations import (
     record_seen,
     update_evaluation,
 )
-from ..listing import Listing, url_identity
+from ..listing import Listing, parse_price, url_identity
 from ..marketplaces import supported_marketplaces
 from ..marketplaces.base import (
     AI_FAILURE_NOTIFY_NONE,
@@ -74,6 +74,9 @@ from ..notification import NotificationStatus
 from ..store import FAILED, SHARED, QueueEntry
 from ..user import User, price_dropped
 from ..utils import CounterItem, hilight
+from .products import EXCLUDED as VERDICT_EXCLUDED
+from .products import PENDING as VERDICT_PENDING
+from .products import verdict_of_score
 from .providers import Handle
 from .runs import RunTracker
 
@@ -335,13 +338,22 @@ async def search(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
         return instance.search_pages(item_config)
 
     found = set()
+    new = 0
     # the run of this search: what it saw and what it costs
     run_of(engine, tenant, entry).start(source_id=market_type, search_id=marketplace_config.name)
     # the health of the source: it starts as working, and a page that fails says why
     _source_health(engine, tenant).source_ok(market_type)
     failed = False
-    for page in await handle.call(pages):
+    try:
+        search_pages = await handle.call(pages)
+    except Exception:
+        # the search failed before it read a page: the run ends here, and the job is retried
+        # under a run of its own
+        run_of(engine, tenant, entry).finish(status="failed", error_kind="search_pages")
+        raise
+    for page in search_pages:
         if engine.is_paused(tenant):
+            run_of(engine, tenant, entry).finish(status="partial", error_kind="paused")
             return
         tenant.logger.info(
             f"""{hilight("[Search]", "info")} Searching {marketplace_config.name} for """
@@ -374,6 +386,10 @@ async def search(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
             found.add(url)
             tenant.counter.increment(CounterItem.LISTING_EXAMINED, item_config.name)
             listing.name = item_config.name
+            # the listing is a product listing from the moment it is seen: the API shows it
+            # whatever the pipeline decides about it
+            if record_listing(engine, tenant, listing, url):
+                new += 1
             engine.enqueue(
                 "seen", tenant, _listing_job(entry, listing, first=count == 0), run=entry.run
             )
@@ -381,7 +397,7 @@ async def search(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
         # every page was read: the source works
         _source_health(engine, tenant).source_ok(market_type)
     # the run of this search: the listings it saw, and whether it found anything new
-    run_of(engine, tenant, entry).add_listings(seen=len(found))
+    run_of(engine, tenant, entry).add_listings(seen=len(found), new=new)
     # a search that queued nothing is over; one that queued work is over when that work is
     _finish_run_if_done(engine, tenant, entry)
 
@@ -412,6 +428,69 @@ class _NoRecords:
 
 
 _NO_RECORDS = _NoRecords()
+
+
+# --- the product tables ------------------------------------------------------------------------
+# What the engine sees and decides is written into the product tables (``listings`` and
+# ``verdicts``), where the API and the viewer read it. Every write is best effort.
+
+
+def record_listing(engine: "Engine", tenant: "Tenant", listing: Listing, url: str = "") -> bool:
+    """Upsert a listing the engine saw into the product table; whether it was new."""
+    records = engine.records
+    if records is None:
+        return False
+    market_type = listing.marketplace
+    row = records.products.record_listing(
+        listing,
+        url or clean_url(listing.post_url, market_type),
+        hunt_id=tenant.name,
+        now=tenant.store.now(),
+    )
+    return bool(row and row.get("is_new"))
+
+
+def record_verdict(
+    engine: "Engine",
+    tenant: "Tenant",
+    listing: Listing,
+    verdict: str,
+    *,
+    reasoning: str = "",
+    confidence: float | None = None,
+    model: str = "",
+    evaluator: str = "",
+) -> None:
+    """Write what was decided about a listing into the product table."""
+    records = engine.records
+    if records is None:
+        return
+    records.products.record_verdict(
+        listing,
+        verdict,
+        hunt_id=tenant.name,
+        reasoning=reasoning,
+        confidence=confidence,
+        model=model,
+        evaluator=evaluator,
+    )
+
+
+def drop(
+    engine: "Engine",
+    tenant: "Tenant",
+    entry: QueueEntry,
+    listing: Listing,
+    item_config: ItemConfig,
+    reason: str,
+) -> None:
+    """A listing dropped before the AI: aimm's record, the verdict EXCLUDED and the count."""
+    if notified_record(tenant, listing, item_config) is None:
+        record_verdict(
+            engine, tenant, listing, VERDICT_EXCLUDED, reasoning=reason, evaluator="prefilter"
+        )
+        run_of(engine, tenant, entry).add_listings(filtered=1)
+    exclude(tenant, listing, item_config, reason)
 
 
 def _health_state_of(error: Exception) -> str:
@@ -501,7 +580,7 @@ async def quick(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
     listing, item_config, _, handle = job
     reason = handle.instance.exclusion_reason(listing, item_config, description_available=False)
     if reason is not None:
-        exclude(tenant, listing, item_config, reason)
+        drop(engine, tenant, entry, listing, item_config, reason)
         return
     engine.enqueue("details", tenant, entry.payload, run=entry.run)
 
@@ -523,6 +602,8 @@ async def details(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None
         return
     for name in DETAIL_FIELDS:
         setattr(listing, name, getattr(found, name))
+    # the page's description, seller and photos reach the product listing
+    record_listing(engine, tenant, listing)
     tenant.logger.debug(
         f"""{hilight("[Retrieve]", "succ")} New item "{listing.title}" from {listing.post_url} is sold by "{listing.seller}" and with description "{listing.description[:100]}..." """
     )
@@ -547,7 +628,7 @@ async def full(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
         # the cached or profile rating may exclude the seller (seller_min_rating)
         reason = instance.exclusion_reason(listing, item_config)
     if reason is not None:
-        exclude(tenant, listing, item_config, reason)
+        drop(engine, tenant, entry, listing, item_config, reason)
         return
     # the batched evaluator: it decides whether the listings of the run are asked about
     # together or one by one
@@ -664,6 +745,27 @@ def _finish_run_if_done(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -
     tracker.finish(status="ok")
 
 
+def finish_when_done(
+    engine: "Engine", tenant: "Tenant", entry: QueueEntry, *, in_queue: bool = True
+) -> None:
+    """After any job of a search: end the run when that was the search's last job.
+
+    The stages end a run in the places they know they are last, but a listing can leave the
+    pipeline in many other ways (it was seen before, a page failed, a filter dropped it), and
+    a run that waits for a stage that never comes stays ``running`` for ever. The engine
+    calls this after every job instead. ``in_queue`` is False for a job that was given up:
+    it is no longer counted by the queue.
+    """
+    if not entry.run or entry.queue not in UPSTREAM:
+        return
+    tracker = run_of(engine, tenant, entry)
+    if tracker.run_id() is None:
+        return
+    if tracker.pending(entry.queue if in_queue else ""):
+        return
+    tracker.finish(status="ok")
+
+
 def ai_failure_policy(item_config: ItemConfig, marketplace_config: MarketplaceConfig) -> str:
     """What aimm does with a listing no AI service could rate.
 
@@ -720,6 +822,14 @@ async def evaluate(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> Non
                 days=tenant.days,
             )
             tenant.counter.increment(CounterItem.EXCLUDED_LISTING, item_config.name)
+            record_verdict(
+                engine,
+                tenant,
+                listing,
+                VERDICT_PENDING,
+                reasoning="no AI service answered",
+                evaluator="none",
+            )
             _finish_run_if_done(engine, tenant, entry)
             return
     engine.enqueue("decide", tenant, {**entry.payload, "rating": asdict(res)}, run=entry.run)
@@ -927,6 +1037,33 @@ def threshold(item_config: ItemConfig, marketplace_config: MarketplaceConfig, fi
     return values[0 if first else -1] if values else DEFAULT_RATING
 
 
+def _record_rating(engine: "Engine", tenant: "Tenant", listing: Listing, res: AIResponse) -> None:
+    """Write the AI's rating of a listing as its verdict (INTEREST / MAYBE / SKIP).
+
+    A listing no AI service rated is PENDING: the answer of "no AI" is not an opinion.
+    """
+    if res.comment == AIResponse.NOT_EVALUATED:
+        record_verdict(
+            engine,
+            tenant,
+            listing,
+            VERDICT_PENDING,
+            reasoning=res.comment,
+            evaluator="none",
+        )
+        return
+    record_verdict(
+        engine,
+        tenant,
+        listing,
+        verdict_of_score(res.score),
+        reasoning=res.comment,
+        confidence=res.score / 5,
+        model=res.name,
+        evaluator="batched" if "batched" in res.name else "per_listing",
+    )
+
+
 async def decide(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
     """Reject a listing rated below the item's threshold; queue the rest for the user."""
     job = _job(tenant, entry)
@@ -934,6 +1071,7 @@ async def decide(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
         return
     listing, item_config, marketplace_config, _ = job
     res = AIResponse(**entry.payload["rating"])
+    _record_rating(engine, tenant, listing, res)
     acceptable = threshold(item_config, marketplace_config, bool(entry.payload.get("first")))
     sent = notified_record(tenant, listing, item_config)
     if sent is not None and sent.rating is not None:
@@ -964,6 +1102,7 @@ async def decide(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
             days=tenant.days,
         )
         tenant.counter.increment(CounterItem.EXCLUDED_LISTING, item_config.name)
+        run_of(engine, tenant, entry).add_listings(filtered=1)
         _finish_run_if_done(engine, tenant, entry)
         return
     if sent is None:
@@ -1115,6 +1254,15 @@ async def check_status(engine: "Engine", tenant: "Tenant", as_of: float | None =
                     ended_at,
                 ):
                     continue
+                if record.state in (SOLD, ENDED) and engine.records is not None:
+                    # the product listing says it is over too
+                    engine.records.products.mark_over(
+                        record.marketplace,
+                        record.id,
+                        record.state,
+                        final_price=parse_price(record.final_price),
+                        closed_at=record.ended_at or None,
+                    )
                 update_evaluation(
                     tenant.store,
                     record.marketplace,

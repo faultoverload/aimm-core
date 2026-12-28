@@ -241,8 +241,34 @@ class Engine:
         # what installed packages run for as long as aimm does (aimm-browser's Chromium)
         self.resources.start_installed()
         self._opened = True
+        self._close_interrupted_runs()
         self._add_engine_timers()
         self.sync()
+
+    def _close_interrupted_runs(self: "Engine") -> None:
+        """End the runs a stopped process left ``running``, as ``interrupted``.
+
+        A run whose search still has jobs in the queue is not one of them: this process
+        picks those jobs up and finishes the run.
+        """
+        records = self.records
+        if records is None:
+            return
+
+        def has_work(run: Dict[str, Any]) -> bool:
+            token = str(run.get("run_token") or "")
+            if not token:
+                return False
+            return any(
+                self.store.queue_count(stage, tenant=str(run.get("hunt_id") or ""), run=token)
+                for stage in pipeline.UPSTREAM
+            )
+
+        closed = records.close_interrupted_runs(has_work)
+        if closed:
+            self.logger.info(
+                f"""{hilight("[Engine]", "warn")} Closed {closed} run(s) a previous process left running."""
+            )
 
     async def start(self: "Engine") -> None:
         """Open the engine, and start its workers, scheduler and watcher."""
@@ -660,6 +686,10 @@ class Engine:
                 self.store.finish(entry.id)  # its tenant is gone
                 return
             await pipeline.STAGES[stage](self, tenant, entry)
+            # the job is done, whichever way it left its listing: the run it belongs to is
+            # over when it was the last
+            if tenant is not None:
+                pipeline.finish_when_done(self, tenant, entry)
             self.store.finish(entry.id)
         except pipeline.Postpone as e:
             self.store.retry(entry.id, delay=e.delay, count=False)
@@ -671,6 +701,9 @@ class Engine:
             log = self.logger if tenant is None else tenant.logger
             if attempts >= self.options.max_attempts:
                 self.store.give_up(entry.id, message)
+                if tenant is not None:
+                    # a job that is given up is not coming back: the run must not wait for it
+                    pipeline.finish_when_done(self, tenant, entry, in_queue=False)
                 log.error(
                     f"""{hilight("[Engine]", "fail")} Gave up the {stage} job {entry.payload} after {attempts} tries: {message}"""
                 )
