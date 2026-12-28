@@ -234,6 +234,15 @@ class Store(Provider):
         """Delete every expired cache entry and evaluation; the number deleted."""
         raise NotImplementedError
 
+    def product_connection(self: "Store") -> Any:
+        """The connection to the database the product tables live in, if there is one.
+
+        The estate-hunter product tables share the store's own database file, so that
+        the engine stays the only writer of it. A store that keeps its data elsewhere has
+        no such connection, and the product tables are not there either.
+        """
+        return None
+
     # --- evaluations --------------------------------------------------------------------------
 
     def evaluation_get(

@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Iterable, List
 
 from ..ai import AIResponse
 from ..digest import pending_digest_windows, send_due_digest
+from ..estate_hunter.retention import clean_store
 from ..evaluations import (
     ENDED,
     EXCLUDED,
@@ -858,6 +859,9 @@ async def clean(engine: "Engine", tenant: "Tenant | None", entry: QueueEntry) ->
     removed = store.expire()
     # jobs given up are kept for a cleaning interval, for inspection
     removed += store.queue_purge(state=FAILED)
+    # the estate-hunter product tables live in the same database: their retention runs
+    # here too, so that the engine stays the only writer of the file
+    removed += await asyncio.to_thread(clean_store, store, now)
     # jobs of tenants the engine no longer has (removed while aimm was stopped); a tenant
     # whose config is broken keeps its jobs for when it is fixed
     known = set(engine.tenants) | set(engine.errors) | {SHARED}
