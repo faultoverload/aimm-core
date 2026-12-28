@@ -13,6 +13,7 @@ from typing import (
     Iterator,
     List,
     Mapping,
+    Optional,
     Tuple,
     Type,
 )
@@ -149,6 +150,19 @@ class Store(Provider):
 
     def close(self: "Store") -> None:
         """Release the store; it is not used afterwards."""
+
+    def product_repository(self: "Store") -> Optional[Any]:
+        """The repository of the product tables, when this store holds them.
+
+        The product tables (``hunts``, ``listings``, ``verdicts``, the rule tables,
+        ``watchlist``, ``source_health``, ``runs``) live in the same database as aimm's own
+        tables. A store that holds them answers with a
+        ``aimm_core.estate_hunter.repository.Repository``; a store that does not answers
+        with None, and the engine keeps no run history and no source health.
+
+        The default is None: only a store that really holds those tables says so.
+        """
+        return None
 
     def recover(self: "Store") -> None:
         """Called when an engine starts, before it claims jobs.
@@ -317,6 +331,22 @@ class Store(Provider):
 
         A job is claimable once it is available and not claimed, or its lease ran out. Two
         callers never get the same job while its lease lasts.
+        """
+        raise NotImplementedError
+
+    def claim_many(
+        self: "Store",
+        queue: str,
+        *,
+        limit: int,
+        lease: float,
+        tenant: str | None = None,
+    ) -> List[QueueEntry]:
+        """Take up to ``limit`` claimable jobs of a queue (of a tenant), oldest first.
+
+        The jobs are claimed together, so that another caller never gets one of them while
+        their lease lasts. Fewer than ``limit`` jobs are returned when there are not that
+        many.
         """
         raise NotImplementedError
 

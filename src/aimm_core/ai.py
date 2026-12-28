@@ -44,6 +44,14 @@ from typing import (
 import requests  # type: ignore
 from PIL import Image
 
+from .batch import (
+    INTEREST,
+    MAYBE,
+    SKIP,
+    BatchVerdict,
+    build_batch_prompt,
+    parse_batch_verdicts,
+)
 from .listing import Listing
 from .marketplaces import marketplace_class
 from .marketplaces.base import TItemConfig, TMarketplaceConfig, resolve_option
@@ -219,6 +227,14 @@ def retry_after(error: Exception) -> float | None:
     return 5
 
 
+# how many listings one batched evaluation holds by default: the most a model reads well
+DEFAULT_BATCH_SIZE = 10
+# the most a batch may hold, whatever the config says
+MAX_BATCH_SIZE = 50
+# the ways a section may ask about listings
+BATCH_MODES = ("per_listing", "batched")
+
+
 @dataclass
 class AIConfig(BaseConfig):
     """An ``[ai.<name>]`` section. A provider adds its own options in a subclass."""
@@ -229,6 +245,16 @@ class AIConfig(BaseConfig):
     requires_api_key: ClassVar[bool] = False
 
     api_key: str | None = None
+    # the environment variable the key is read from, when the section names one. Without
+    # it the provider's own variable (api_key_env above) is used. A section that talks to
+    # a server of its own (OpenCode Go, a self-hosted model, a gateway) names its own
+    # variable, so that the key of one service is never confused with the key of another.
+    #
+    # The name is api_key_var and not api_key_env on purpose: api_key_env belongs to the
+    # provider, which sets it as a class attribute. A section may not take that name, or
+    # the section's own variable would take the provider's place and the provider's own
+    # variable would stop being read.
+    api_key_var: str | None = None
     # the provider of the section (see plugins.Registry.resolve)
     provider: str | None = None
     model: str | None = None
@@ -240,6 +266,21 @@ class AIConfig(BaseConfig):
     use_images: bool | int = True
     # the most requests the service accepts, e.g. "15/minute"; sent evenly spaced
     rate_limit: str | None = None
+    # how many listings one batched evaluation may hold; the most the model reads well
+    batch_size: int = DEFAULT_BATCH_SIZE
+    # "per_listing" (the default) asks about one listing at a time; "batched" asks about
+    # several at once, which sends the rubric once instead of once per listing
+    batch_mode: str = "per_listing"
+    # whether this service can answer for several listings at once. None (the default)
+    # leaves the question to the backend: the backend says yes or no by its own
+    # ``supports_batch``. True or False answers it for the backend, which a section of
+    # an upstream package cannot change: aimm-core does not own the OpenAI-compatible
+    # backend, so the hunt says that its section can take a batch.
+    supports_batch: bool | None = None
+    # what a 1,000 input tokens cost, in dollars; and the output ones. Without them the
+    # cost of a call is not known (the tokens are still counted).
+    cost_per_1k_input: float | None = None
+    cost_per_1k_output: float | None = None
 
     def handle_provider(self: "AIConfig") -> None:
         if self.provider is None:
@@ -251,17 +292,29 @@ class AIConfig(BaseConfig):
             raise ValueError(supported_ai_backends.unknown_message(self.name, provider))
         self.provider = provider
 
+    def handle_api_key_var(self: "AIConfig") -> None:
+        if self.api_key_var is None:
+            return
+        if not isinstance(self.api_key_var, str) or not self.api_key_var.strip():
+            raise ValueError(
+                f"AI service {hilight(self.name)} api_key_var must be the name of an "
+                'environment variable, e.g. "OPENCODE_GO_API_KEY".'
+            )
+        self.api_key_var = self.api_key_var.strip()
+
     def handle_api_key(self: "AIConfig") -> None:
-        if self.api_key is None and self.api_key_env:
-            self.api_key = os.environ.get(self.api_key_env) or None
+        # the variable the section names, else the one its provider names.
+        # The fields are handled in the order they are declared, so this may run before
+        # the section's own variable is checked: a variable that is not a name is ignored
+        # here and refused by handle_api_key_var.
+        variable = self.api_key_var if isinstance(self.api_key_var, str) else None
+        variable = variable or self.api_key_env
+        if self.api_key is None and variable:
+            self.api_key = os.environ.get(variable) or None
         if self.api_key is None:
             if self.requires_api_key and self.enabled is not False:
-                example = f'"${{{self.api_key_env}}}"' if self.api_key_env else '"..."'
-                where = (
-                    f", or set the environment variable {self.api_key_env}"
-                    if self.api_key_env
-                    else ""
-                )
+                example = f'"${{{variable}}}"' if variable else '"..."'
+                where = f", or set the environment variable {variable}" if variable else ""
                 raise ValueError(
                     f"AI service {hilight(self.name)} requires a string api_key, e.g. "
                     f"api_key = {example}{where}."
@@ -302,6 +355,48 @@ class AIConfig(BaseConfig):
                 "AIConfig requires use_images to be true, false or a number of photos (0 or more)."
             )
 
+    def handle_batch_size(self: "AIConfig") -> None:
+        if not isinstance(self.batch_size, int) or self.batch_size < 1:
+            raise ValueError("AIConfig requires a positive integer batch_size.")
+        if self.batch_size > MAX_BATCH_SIZE:
+            raise ValueError(
+                f"AIConfig requires a batch_size of at most {MAX_BATCH_SIZE} listings."
+            )
+
+    def handle_batch_mode(self: "AIConfig") -> None:
+        if not isinstance(self.batch_mode, str):
+            raise ValueError("AIConfig requires a string batch_mode.")
+        mode = self.batch_mode.strip().lower()
+        if mode not in BATCH_MODES:
+            raise ValueError(
+                "AIConfig requires a batch_mode of "
+                + " or ".join(f'"{x}"' for x in BATCH_MODES)
+                + "."
+            )
+        self.batch_mode = mode
+
+    def handle_supports_batch(self: "AIConfig") -> None:
+        if self.supports_batch is None:
+            return
+        if not isinstance(self.supports_batch, bool):
+            raise ValueError(
+                f"AI service {hilight(self.name)} supports_batch must be true or false."
+            )
+
+    def handle_cost_per_1k_input(self: "AIConfig") -> None:
+        self._check_price("cost_per_1k_input")
+
+    def handle_cost_per_1k_output(self: "AIConfig") -> None:
+        self._check_price("cost_per_1k_output")
+
+    def _check_price(self: "AIConfig", name: str) -> None:
+        value = getattr(self, name)
+        if value is None:
+            return
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+            raise ValueError(f"AIConfig requires a positive number {name}.")
+        setattr(self, name, float(value))
+
     @property
     def image_count(self: "AIConfig") -> int:
         """How many photos of a listing to send: 0 for none, 1 for the first one."""
@@ -314,6 +409,12 @@ TAIConfig = TypeVar("TAIConfig", bound=AIConfig)
 EVALUATE_SYSTEM = (
     "You are a helpful assistant that can confirm if a user's search criteria matches the item "
     "he is interested in."
+)
+# what the AI is told it is, when it rates several listings at once
+BATCH_SYSTEM = (
+    "You are a helpful assistant that rates marketplace listings for a user. "
+    "You are given several listings at once and answer about each of them, one JSON object "
+    "per listing, in the order the listings are given."
 )
 # told to the AI along with the photo, so it checks what is actually for sale
 IMAGE_NOTE = (
@@ -421,6 +522,9 @@ class AIBackend(Provider, Generic[TAIConfig]):
     # whether ``complete`` takes more photos in ``images``; without it only the first photo of
     # a listing is sent, whatever ``use_images`` says
     multiple_images: ClassVar[bool] = False
+    # whether this backend can answer for several listings at once. A backend that cannot
+    # keeps working: the default ``evaluate_batch`` asks about one listing at a time.
+    supports_batch: ClassVar[bool] = False
 
     # --- hooks: guidance other packages read, as data ----------------------------------------
     # Each has a neutral default; a plugin overrides the ones it supports.
@@ -819,6 +923,214 @@ class AIBackend(Provider, Generic[TAIConfig]):
         if counter is not None:
             counter.increment(CounterItem.NEW_AI_QUERY, item_config.name)
         return res
+
+    # --- the batched evaluator -----------------------------------------------------------------
+
+    @property
+    def batch_size(self: "AIBackend") -> int:
+        """How many listings one batched evaluation may hold."""
+        return getattr(self.config, "batch_size", DEFAULT_BATCH_SIZE) or DEFAULT_BATCH_SIZE
+
+    def can_batch(self: "AIBackend") -> bool:
+        """Whether this service can answer for several listings at once.
+
+        The section answers for its backend when it says so: a section of an upstream
+        package cannot change that package's own answer, and the hunt needs the rubric
+        to be sent once for a whole batch. Without the section's answer, the backend's
+        own ``supports_batch`` stands.
+        """
+        said = getattr(self.config, "supports_batch", None)
+        if isinstance(said, bool):
+            return said
+        return bool(self.supports_batch)
+
+    def get_batch_rules(self: "AIBackend") -> str:
+        """What a verdict means, as the rules are told to the model.
+
+        Empty by default: what the verdicts mean is the user's, not aimm's. A backend (or a
+        product built on aimm) that knows the rules overrides this.
+        """
+        return ""
+
+    def get_batch_prompt(
+        self: "AIBackend", listings: Sequence[Listing], item_config: TItemConfig
+    ) -> str:
+        """The prompt of a batched evaluation: the rules, and the listings to judge."""
+        described = [
+            {
+                "listing_id": listing.id,
+                "title": listing.title,
+                "description": listing.description,
+                "price": listing.price,
+                "location": listing.location,
+                "condition": listing.condition,
+                "url": listing.post_url,
+            }
+            for listing in listings
+        ]
+        return build_batch_prompt(described, self.get_batch_rules())
+
+    def ask_batch(self: "AIBackend", listings: Sequence[Listing], item_config: TItemConfig) -> str:
+        """The AI's answer about several listings at once.
+
+        Up to ``max_retries`` tries. A request that fails is tried again; the caller reads
+        the answer with ``aimm_core.batch.parse_batch_verdicts``.
+        """
+        prompt = self.get_batch_prompt(listings, item_config)
+        retries = 0
+        last_error: Exception | None = None
+        while retries < self.config.max_retries:
+            self.connect()
+            self.wait_for_rate_limit()
+            self.last_usage = None
+            try:
+                return self.complete(BATCH_SYSTEM, prompt, timeout=self.config.timeout)
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                last_error = e
+                retries += 1
+                if self.logger:
+                    self.logger.error(
+                        f"""{hilight("[AI-Error]", "fail")} {self.config.name} failed to evaluate a batch of {len(listings)} listings: {e}"""
+                    )
+                delay = self.retry_delay(e)
+                self.client = None
+                time.sleep(delay)
+        raise RuntimeError(
+            f"{self.config.name} failed to evaluate a batch of {len(listings)} listings "
+            f"after {retries} retries"
+        ) from last_error
+
+    def evaluate_batch(
+        self: "AIBackend",
+        listings: Sequence[Listing],
+        item_config: TItemConfig,
+        marketplace_config: TMarketplaceConfig,
+        store: "StoreScope | None" = None,
+        counter: Counter | None = None,
+    ) -> Dict[str, BatchVerdict]:
+        """Rate several listings at once: what the AI concluded about each of them.
+
+        The verdicts are by listing id. A listing the AI did not answer for is asked for
+        again, on its own, so that no listing is lost; a listing the AI cannot answer for
+        at all is left out of the result, and the caller decides what to do with it.
+
+        The default asks about one listing at a time, so a backend that knows nothing of
+        batches keeps working.
+        """
+        verdicts: Dict[str, BatchVerdict] = {}
+        if not listings:
+            return verdicts
+        if self.can_batch() and self.config.batch_mode == "batched":
+            self._evaluate_in_batches(
+                listings, item_config, marketplace_config, store, counter, verdicts
+            )
+            return verdicts
+        # one listing at a time: the same way as evaluate, so the cache is used as usual
+        for listing in listings:
+            try:
+                res = self.evaluate(listing, item_config, marketplace_config, store, counter)
+            except Exception as e:
+                if self.logger:
+                    self.logger.error(
+                        f"""{hilight("[AI-Error]", "fail")} Failed to get an answer for {hilight(listing.title)}: {e}"""
+                    )
+                continue
+            verdicts[listing.id] = BatchVerdict(
+                listing_id=listing.id,
+                verdict=self.verdict_of(res),
+                confidence=res.score / 5,
+                reasoning=res.comment,
+            )
+        return verdicts
+
+    def _evaluate_in_batches(
+        self: "AIBackend",
+        listings: Sequence[Listing],
+        item_config: TItemConfig,
+        marketplace_config: TMarketplaceConfig,
+        store: "StoreScope | None",
+        counter: Counter | None,
+        verdicts: Dict[str, BatchVerdict],
+    ) -> None:
+        """Ask about the listings in batches of at most ``batch_size``, and fill ``verdicts``."""
+        size = max(1, self.batch_size)
+        for start in range(0, len(listings), size):
+            chunk = list(listings[start : start + size])
+            if counter is not None:
+                counter.increment(CounterItem.AI_QUERY, item_config.name)
+            try:
+                answer = self.ask_batch(chunk, item_config)
+            except Exception as e:
+                if self.logger:
+                    self.logger.error(
+                        f"""{hilight("[AI-Error]", "fail")} Failed to get an answer for a batch of {len(chunk)} listings: {e}"""
+                    )
+                continue
+            if self.logger:
+                self.logger.debug(
+                    f"""{hilight("[AI-Response]", "info")} {" ".join(answer.split())}{self.usage_note()}"""
+                )
+            self._count_usage(counter, item_config.name)
+            ids = [listing.id for listing in chunk]
+            found = parse_batch_verdicts(answer, ids)
+            answered = False
+            for listing, verdict in zip(chunk, found, strict=True):
+                if verdict is None:
+                    continue
+                answered = True
+                verdicts[listing.id] = verdict
+            if counter is not None and answered:
+                counter.increment(CounterItem.NEW_AI_QUERY, item_config.name)
+            # a listing the model did not answer for is asked for again, on its own
+            missed = [
+                listing for listing, verdict in zip(chunk, found, strict=True) if verdict is None
+            ]
+            for listing in missed:
+                try:
+                    res = self.evaluate(listing, item_config, marketplace_config, store, counter)
+                except Exception as e:
+                    if self.logger:
+                        self.logger.error(
+                            f"""{hilight("[AI-Error]", "fail")} Failed to get an answer for {hilight(listing.title)}: {e}"""
+                        )
+                    continue
+                verdicts[listing.id] = BatchVerdict(
+                    listing_id=listing.id,
+                    verdict=self.verdict_of(res),
+                    confidence=res.score / 5,
+                    reasoning=res.comment,
+                )
+
+    def _count_usage(self: "AIBackend", counter: Counter | None, item_name: str) -> None:
+        """Count what the last request used, in tokens and in money."""
+        if counter is None or self.last_usage is None:
+            return
+        sent, received = self.last_usage
+        counter.increment(CounterItem.AI_INPUT_TOKENS, item_name, sent)
+        counter.increment(CounterItem.AI_OUTPUT_TOKENS, item_name, received)
+        cost = self.cost_of(sent, received)
+        if cost is not None:
+            counter.add_cost(CounterItem.AI_COST_USD, item_name, cost)
+
+    def cost_of(self: "AIBackend", tokens_in: int, tokens_out: int) -> float | None:
+        """What a call with these tokens cost, in dollars; None if the price is not known."""
+        price_in = getattr(self.config, "cost_per_1k_input", None)
+        price_out = getattr(self.config, "cost_per_1k_output", None)
+        if price_in is None and price_out is None:
+            return None
+        return (tokens_in / 1000) * float(price_in or 0.0) + (tokens_out / 1000) * float(
+            price_out or 0.0
+        )
+
+    def verdict_of(self: "AIBackend", res: AIResponse) -> str:
+        """The verdict of a rating on the scale of 1 to 5: INTEREST, MAYBE or SKIP."""
+        if res.score >= 4:
+            return INTEREST
+        if res.score == 3:
+            return MAYBE
+        return SKIP
 
 
 supported_ai_backends: Registry[AIBackend] = Registry(

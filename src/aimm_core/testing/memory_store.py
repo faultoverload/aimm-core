@@ -44,6 +44,8 @@ class MemoryStore(Store):
         self._ids = itertools.count(1)
         self._schedule: Dict[Tuple[str, str], float] = {}
         self._state: Dict[Tuple[str, str], str] = {}
+        # (tenant, run id) -> the run, as JSON
+        self._runs: Dict[Tuple[str, str], str] = {}
 
     # --- caches -------------------------------------------------------------------------------
 
@@ -320,6 +322,33 @@ class MemoryStore(Store):
             job.entry.state = CLAIMED
             job.lease_until = now + lease
             return replace(job.entry, payload=loads(dumps(job.entry.payload)))
+
+    def claim_many(
+        self: "MemoryStore",
+        queue: str,
+        *,
+        limit: int,
+        lease: float,
+        tenant: str | None = None,
+    ) -> List[QueueEntry]:
+        now = self.clock()
+        with self._lock:
+            jobs = sorted(
+                (
+                    j
+                    for j in self._jobs.values()
+                    if j.entry.queue == queue
+                    and (tenant is None or j.entry.tenant == tenant)
+                    and self._claimable(j, now)
+                ),
+                key=self._order,
+            )[: max(0, int(limit))]
+            claimed: List[QueueEntry] = []
+            for job in jobs:
+                job.entry.state = CLAIMED
+                job.lease_until = now + lease
+                claimed.append(replace(job.entry, payload=loads(dumps(job.entry.payload))))
+            return claimed
 
     def finish(self: "MemoryStore", entry_id: int) -> None:
         with self._lock:

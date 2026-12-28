@@ -30,7 +30,7 @@ import uuid
 from dataclasses import dataclass, field
 from logging import Logger
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ..config import Config
 from ..control import MonitorControl
@@ -50,6 +50,7 @@ from ..utils import hash_dict, hilight
 from . import pipeline
 from .crawl_delay import HostGates
 from .providers import Handle, ProviderPool
+from .records import EngineRecords
 from .schedule import (
     Clock,
     Quotas,
@@ -71,6 +72,9 @@ from .tenant import Tenant
 
 __all__ = ["DEFAULT_CONCURRENCY", "Engine", "EngineOptions"]
 
+# the marker of "the records are not known yet": the store may not be open
+_UNSET = object()
+
 # workers of each stage
 DEFAULT_CONCURRENCY: Dict[str, int] = {
     "search": 2,
@@ -79,6 +83,9 @@ DEFAULT_CONCURRENCY: Dict[str, int] = {
     "details": 4,
     "full": 4,
     "evaluate": 4,
+    # one worker: a batch is claimed as a whole, and a second worker would only take
+    # the batch of another tenant
+    "evaluate_batch": 1,
     "decide": 2,
     "notify": 2,
     "digest": 1,
@@ -170,12 +177,25 @@ class Engine:
         # jobs being done
         self._busy = 0
         self._quota_cache: Dict[str, Quota | None] = {}
+        # the run history and the source health, when the store holds the product tables
+        self._records: Any = _UNSET
 
     @property
     def store(self: "Engine") -> Store:
         if self._store is None:
             raise RuntimeError("The engine is not open.")
         return self._store
+
+    @property
+    def records(self: "Engine") -> Optional[EngineRecords]:
+        """The run history and the health of the sources, when the store holds them.
+
+        None when the store has no product tables: the engine then keeps no history and
+        goes on working.
+        """
+        if self._records is _UNSET:
+            self._records = EngineRecords.for_store(self._store, self.logger)
+        return self._records
 
     # --- starting and stopping ----------------------------------------------------------------
 

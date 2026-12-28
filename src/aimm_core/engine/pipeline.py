@@ -37,7 +37,9 @@ from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Iterable, List, Tuple
 
 from ..ai import AIResponse
+from ..batch import INTEREST, MAYBE, SKIP, BatchVerdict
 from ..digest import pending_digest_windows, send_due_digest
+from ..estate_hunter.records import SourceHealthState
 from ..estate_hunter.retention import clean_store
 from ..evaluations import (
     ENDED,
@@ -73,6 +75,7 @@ from ..store import FAILED, SHARED, QueueEntry
 from ..user import User, price_dropped
 from ..utils import CounterItem, hilight
 from .providers import Handle
+from .runs import RunTracker
 
 if TYPE_CHECKING:
     from .engine import Engine
@@ -89,7 +92,7 @@ __all__ = [
 ]
 
 # the stages a search's listings go through before notification
-UPSTREAM = ("search", "seen", "quick", "details", "full", "evaluate", "decide")
+UPSTREAM = ("search", "seen", "quick", "details", "full", "evaluate", "evaluate_batch", "decide")
 
 # before a digest, the pages of listings notified this recently are opened again to see whether
 # they sold, at most this many per item, and not again within STATUS_RECHECK_AFTER
@@ -332,6 +335,11 @@ async def search(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
         return instance.search_pages(item_config)
 
     found = set()
+    # the run of this search: what it saw and what it costs
+    run_of(engine, tenant, entry).start(source_id=market_type, search_id=marketplace_config.name)
+    # the health of the source: it starts as working, and a page that fails says why
+    _source_health(engine, tenant).source_ok(market_type)
+    failed = False
     for page in await handle.call(pages):
         if engine.is_paused(tenant):
             return
@@ -346,6 +354,12 @@ async def search(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
             tenant.logger.error(
                 f"""{hilight("[Search]", "fail")} Failed to search {page.phrase} from {page.city}: {e}"""
             )
+            # the source says what state it is in by the error it raises; anything else
+            # is a bug, and a bug leaves the source degraded
+            _source_health(engine, tenant).source_failed(
+                market_type, _health_state_of(e), message=str(e)
+            )
+            failed = True
             continue
         if not listings:
             tenant.logger.warning(
@@ -363,6 +377,55 @@ async def search(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
             engine.enqueue(
                 "seen", tenant, _listing_job(entry, listing, first=count == 0), run=entry.run
             )
+    if not failed:
+        # every page was read: the source works
+        _source_health(engine, tenant).source_ok(market_type)
+    # the run of this search: the listings it saw, and whether it found anything new
+    run_of(engine, tenant, entry).add_listings(seen=len(found))
+    # a search that queued nothing is over; one that queued work is over when that work is
+    _finish_run_if_done(engine, tenant, entry)
+
+
+def _source_health(engine: "Engine", tenant: "Tenant") -> Any:
+    """The records of the engine, or a stand-in that writes nothing.
+
+    A store without the product tables has no records; the search goes on and simply
+    keeps no health.
+    """
+    records = engine.records
+    if records is None:
+        return _NO_RECORDS
+    return records
+
+
+class _NoRecords:
+    """The records of a store that has none: every write is a no-op."""
+
+    def source_ok(self, source_id: str, **kwargs: Any) -> None:
+        """The source worked (nothing to write)."""
+
+    def source_failed(self, source_id: str, *args: Any, **kwargs: Any) -> None:
+        """The source did not work (nothing to write)."""
+
+    def source_disabled(self, source_id: str, **kwargs: Any) -> None:
+        """The source is switched off (nothing to write)."""
+
+
+_NO_RECORDS = _NoRecords()
+
+
+def _health_state_of(error: Exception) -> str:
+    """The health state an error means.
+
+    A collector says which state it is in by the error it raises: the error names a
+    ``state`` (``login_required``, ``markup_changed``, ``blocked``, ``disabled``,
+    ``rate_limited``, ``network_error``). An error that names no state is a bug, and a
+    bug leaves the source degraded.
+    """
+    state = getattr(error, "state", None)
+    if isinstance(state, str) and SourceHealthState.is_valid(state):
+        return state
+    return SourceHealthState.DEGRADED
 
 
 def reconsider(
@@ -486,7 +549,9 @@ async def full(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
     if reason is not None:
         exclude(tenant, listing, item_config, reason)
         return
-    engine.enqueue("evaluate", tenant, _listing_job(entry, listing), run=entry.run)
+    # the batched evaluator: it decides whether the listings of the run are asked about
+    # together or one by one
+    engine.enqueue("evaluate_batch", tenant, _listing_job(entry, listing), run=entry.run)
 
 
 def log_rating(tenant: "Tenant", listing: Listing, item: str, res: AIResponse) -> None:
@@ -523,6 +588,82 @@ async def rate(
     return AIResponse(5, AIResponse.NOT_EVALUATED)
 
 
+async def rate_with_usage(
+    engine: "Engine",
+    tenant: "Tenant",
+    entry: QueueEntry,
+    listing: Listing,
+    item_config: ItemConfig,
+    marketplace_config: MarketplaceConfig,
+) -> AIResponse:
+    """The rating of the listing, and what the call that gave it used.
+
+    The tokens the provider reported are added to the run of the search, so that the run
+    says what the AI cost.
+    """
+    for name, handle in tenant.agents(item_config, marketplace_config):
+        try:
+            res = await handle.call(
+                handle.instance.evaluate,
+                listing,
+                item_config,
+                marketplace_config,
+                tenant.store,
+                tenant.counter,
+            )
+        except Exception as e:
+            tenant.logger.error(
+                f"""{hilight("[AI]", "fail")} Failed to get an answer from {name}: {e}"""
+            )
+            continue
+        _record_ai_usage(engine, tenant, entry, handle)
+        return res
+    return AIResponse(5, AIResponse.NOT_EVALUATED)
+
+
+# --- the run of a search ---------------------------------------------------------------------------
+# The run of a search is the history the card asks for: what the search saw, what the AI
+# calls it made cost. The run is started by the search stage and finished when the search
+# has no more work to do; every write to it is best effort, so a search never fails
+# because of it.
+
+
+def run_of(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> "RunTracker":
+    """The tracker of the run this job belongs to."""
+    return RunTracker(engine, tenant).track(entry.run)
+
+
+def _record_ai_usage(
+    engine: "Engine",
+    tenant: "Tenant",
+    entry: QueueEntry,
+    handle: Any,
+) -> None:
+    """Add what the AI's last call used to the run of the search.
+
+    The provider's own count is used: the number of tokens it reported, not an estimate.
+    A service that reports nothing adds nothing.
+    """
+    usage = getattr(handle.instance, "last_usage", None)
+    if not usage:
+        return
+    try:
+        sent, received = usage
+    except (TypeError, ValueError):
+        return
+    run_of(engine, tenant, entry).add_ai_usage(int(sent or 0), int(received or 0))
+
+
+def _finish_run_if_done(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
+    """Finish the run of the search when the search has no more work to do."""
+    tracker = run_of(engine, tenant, entry)
+    if tracker.run_id() is None:
+        return
+    if tracker.pending(entry.queue):
+        return
+    tracker.finish(status="ok")
+
+
 def ai_failure_policy(item_config: ItemConfig, marketplace_config: MarketplaceConfig) -> str:
     """What aimm does with a listing no AI service could rate.
 
@@ -539,7 +680,7 @@ async def evaluate(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> Non
     if job is None:
         return
     listing, item_config, marketplace_config, _ = job
-    res = await rate(tenant, listing, item_config, marketplace_config)
+    res = await rate_with_usage(engine, tenant, entry, listing, item_config, marketplace_config)
     log_rating(tenant, listing, item_config.name, res)
     if res.comment == AIResponse.NOT_EVALUATED:
         # no AI service answered: the policy decides what happens to the listing
@@ -579,8 +720,205 @@ async def evaluate(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> Non
                 days=tenant.days,
             )
             tenant.counter.increment(CounterItem.EXCLUDED_LISTING, item_config.name)
+            _finish_run_if_done(engine, tenant, entry)
             return
     engine.enqueue("decide", tenant, {**entry.payload, "rating": asdict(res)}, run=entry.run)
+
+
+# --- the batched evaluator -----------------------------------------------------------------------
+
+
+# what a verdict of a batched evaluation is worth on the scale of 1 to 5 that the rest of
+# the pipeline uses. The pipeline knows a rating, not a verdict, so the verdict is read as
+# the rating it stands for.
+VERDICT_SCORES = {INTEREST: 5, MAYBE: 3, SKIP: 1}
+
+
+def rating_of(verdict: BatchVerdict) -> AIResponse:
+    """The rating a verdict stands for, in the pipeline's own terms.
+
+    The reason the model gave is kept as the comment, so it reaches the log and the
+    evaluation record as an ordinary rating's comment does.
+    """
+    return AIResponse(
+        VERDICT_SCORES.get(verdict.verdict, 1),
+        verdict.reasoning or verdict.verdict,
+        name="AI (batched)",
+    )
+
+
+async def evaluate_batch(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
+    """Rate several listings at once: one request for the batch, one verdict each.
+
+    The listings wait for each other in the ``evaluate_batch`` queue. This stage takes up
+    to ``batch_size`` of them at once, asks the AI about them in one request, and sends
+    each of them on to ``decide`` with its own verdict. A listing the AI did not answer
+    for is asked for again, on its own, so that no listing is lost.
+
+    The stage works whatever the AI section says: with ``batch_mode = "per_listing"`` (the
+    default) the listings are rated one by one, which is what aimm always did, so a config
+    that says nothing keeps working.
+    """
+    limit = batch_size_of(tenant, entry)
+    claimed = engine.store.claim_many(
+        entry.queue, limit=limit, lease=engine.options.lease, tenant=entry.tenant
+    )
+    entries = [entry] + [e for e in claimed if e.id != entry.id]
+    groups = _batch_groups(tenant, entries)
+    for group in groups:
+        await _rate_group(engine, tenant, group)
+    # the jobs this stage took are its own now: they are finished here, not by the caller
+    for taken in claimed:
+        if taken.id != entry.id:
+            engine.store.finish(taken.id)
+
+
+def batch_size_of(tenant: "Tenant", entry: QueueEntry) -> int:
+    """How many listings one batch of this job may hold.
+
+    The size belongs to the AI service that answers: it is the one that reads the
+    listings. The first service of the item is asked, as the ordinary stages do.
+    """
+    target = tenant.target(entry.payload.get("item", ""), entry.payload.get("marketplace", ""))
+    if target is None:
+        return 1
+    item_config, marketplace_config, _ = target
+    for _, agent in tenant.agents(item_config, marketplace_config):
+        config = getattr(agent.instance, "config", None)
+        size = getattr(config, "batch_size", None)
+        if isinstance(size, int) and size > 0:
+            return size
+    return 1
+
+
+def _batched(tenant: "Tenant", entry: QueueEntry) -> bool:
+    """Whether the listings of this job are asked about together.
+
+    The AI service that answers says so: it has to support batches, and its section has
+    to ask for them. Without that, the listings are rated one by one.
+
+    Whether the service supports batches is the backend's own answer, unless the section
+    answers for it (``supports_batch`` in the ``[ai.*]`` section): a section of an
+    upstream package cannot change that package, and the hunt says so itself.
+    """
+    target = tenant.target(entry.payload.get("item", ""), entry.payload.get("marketplace", ""))
+    if target is None:
+        return False
+    item_config, marketplace_config, _ = target
+    for _, agent in tenant.agents(item_config, marketplace_config):
+        if not _can_batch(agent.instance):
+            continue
+        mode = getattr(getattr(agent.instance, "config", None), "batch_mode", "per_listing")
+        if mode == "batched":
+            return True
+    return False
+
+
+def _can_batch(instance: Any) -> bool:
+    """Whether an AI service can answer for several listings at once.
+
+    The backend's own method answers, when it has one; a backend of an older aimm-core
+    has not, and then the class attribute is the answer.
+    """
+    can_batch = getattr(instance, "can_batch", None)
+    if callable(can_batch):
+        return bool(can_batch())
+    return bool(getattr(instance, "supports_batch", False))
+
+
+def _batch_groups(tenant: "Tenant", entries: List[QueueEntry]) -> List[List[QueueEntry]]:
+    """The jobs of a batch, grouped by what they have in common.
+
+    Only the listings of the same item in the same marketplace are rated together: they
+    share the rubric and the threshold. A job whose config no longer has the item is left
+    out (it is dropped, as it is in the ordinary stages).
+    """
+    groups: Dict[Tuple[str, str], List[QueueEntry]] = {}
+    for entry in entries:
+        item = entry.payload.get("item", "")
+        marketplace = entry.payload.get("marketplace", "")
+        if tenant.target(item, marketplace) is None:
+            continue
+        groups.setdefault((item, marketplace), []).append(entry)
+    return list(groups.values())
+
+
+async def _rate_group(engine: "Engine", tenant: "Tenant", group: List[QueueEntry]) -> None:
+    """Rate the listings of one group: one request for the batch, one verdict each."""
+    job = _job(tenant, group[0])
+    if job is None:
+        return
+    _, item_config, marketplace_config, _ = job
+    listings: List[Listing] = []
+    jobs: List[Tuple[QueueEntry, Listing]] = []
+    for entry in group:
+        found = _job(tenant, entry)
+        if found is None:
+            continue
+        listing = found[0]
+        listings.append(listing)
+        jobs.append((entry, listing))
+    if not listings:
+        return
+    if not _batched(tenant, group[0]):
+        # the AI is asked about one listing at a time: the ordinary stage does that, with
+        # the cache and the failure policy of aimm
+        for entry, _ in jobs:
+            engine.enqueue("evaluate", tenant, entry.payload, run=entry.run)
+        return
+    verdicts = await _batch_verdicts(
+        engine, tenant, group[0], listings, item_config, marketplace_config
+    )
+    for entry, listing in jobs:
+        verdict = verdicts.get(listing.id)
+        if verdict is None:
+            # the AI said nothing about this listing: it is not decided, and it is not
+            # lost either - it is asked for again, on its own, by the ordinary stage
+            engine.enqueue("evaluate", tenant, entry.payload, run=entry.run)
+            continue
+        res = rating_of(verdict)
+        log_rating(tenant, listing, item_config.name, res)
+        engine.enqueue(
+            "decide",
+            tenant,
+            {**entry.payload, "rating": asdict(res)},
+            run=entry.run,
+        )
+
+
+async def _batch_verdicts(
+    engine: "Engine",
+    tenant: "Tenant",
+    entry: QueueEntry,
+    listings: List[Listing],
+    item_config: ItemConfig,
+    marketplace_config: MarketplaceConfig,
+) -> Dict[str, BatchVerdict]:
+    """What the AI concluded about the listings of a batch, by listing id.
+
+    The first AI service that answers wins, as it does for one listing at a time. A
+    service that cannot answer for several listings at once is asked about one listing at
+    a time, which is what it has always done.
+    """
+    for name, agent in tenant.agents(item_config, marketplace_config):
+        try:
+            found = await agent.call(
+                agent.instance.evaluate_batch,
+                listings,
+                item_config,
+                marketplace_config,
+                tenant.store,
+                tenant.counter,
+            )
+        except Exception as e:
+            tenant.logger.error(
+                f"""{hilight("[AI-Error]", "fail")} Failed to get an answer from {name}: {e}"""
+            )
+            continue
+        _record_ai_usage(engine, tenant, entry, agent)
+        if found:
+            return found
+    return {}
 
 
 def threshold(item_config: ItemConfig, marketplace_config: MarketplaceConfig, first: bool) -> int:
@@ -610,6 +948,7 @@ async def decide(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
             f"""{hilight("[Skip]", "fail")} Rating {hilight(f"{res.conclusion} ({res.score})")} for {listing.title} is below threshold {acceptable}."""
         )
         if sent is not None:
+            _finish_run_if_done(engine, tenant, entry)
             return
         record_evaluation(
             tenant.store,
@@ -625,10 +964,12 @@ async def decide(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
             days=tenant.days,
         )
         tenant.counter.increment(CounterItem.EXCLUDED_LISTING, item_config.name)
+        _finish_run_if_done(engine, tenant, entry)
         return
     if sent is None:
         tenant.counter.increment(CounterItem.NEW_VALIDATED_LISTING, item_config.name)
     if not tenant.users_for(item_config, marketplace_config):
+        _finish_run_if_done(engine, tenant, entry)
         return
     group = entry.run
     # the listing waits for its message; one message (job) per search
@@ -645,6 +986,8 @@ async def decide(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
         run=entry.run,
         key=group,
     )
+    # the search is over when its last listing is decided
+    _finish_run_if_done(engine, tenant, entry)
 
 
 def message_groups(
@@ -906,6 +1249,7 @@ STAGES: Dict[str, StageFunction] = {
     "details": details,
     "full": full,
     "evaluate": evaluate,
+    "evaluate_batch": evaluate_batch,
     "decide": decide,
     "notify": notify,
     "digest": digest,

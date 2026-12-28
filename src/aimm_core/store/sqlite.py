@@ -13,8 +13,10 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar, Dict, List, Mapping, Sequence, Tuple
+from typing import Any, ClassVar, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from ..estate_hunter.migrations import apply_migrations
+from ..estate_hunter.repository import Repository
 from ..utils import hilight
 from .base import (
     CLAIMED,
@@ -135,6 +137,9 @@ class SqliteStore(Store):
             if self.path != ":memory:":
                 Path(self.path).parent.mkdir(parents=True, exist_ok=True)
             self._db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+            # the rows are read by name as well as by position (the product repository reads
+            # them by name)
+            self._db.row_factory = sqlite3.Row
             if self.path != ":memory:":
                 self._db.execute("PRAGMA journal_mode=WAL")
             self._db.executescript(SCHEMA)
@@ -147,6 +152,31 @@ class SqliteStore(Store):
     def close(self: "SqliteStore") -> None:
         with self._lock:
             self._db.close()
+
+    def adopt_product_connection(self: "SqliteStore", connection: sqlite3.Connection) -> None:
+        """Use another connection to the same database for the product tables.
+
+        The product tables live in the same file as aimm's own tables, but a caller may
+        open the file a second time (the viewer does, read-only). The store then writes the
+        run history and the source health through that connection.
+        """
+        self._product_connection = connection
+
+    def product_repository(self: "SqliteStore") -> Optional[Any]:
+        """The repository of the product tables, when they are there.
+
+        The product migrations are applied when the store is opened, so that the run
+        history and the source health have their tables. A database that cannot hold them
+        (a read-only file, an old file) simply has no repository: the engine keeps no
+        history and goes on working.
+        """
+        with self._lock:
+            connection = getattr(self, "_product_connection", None) or self._db
+            try:
+                apply_migrations(connection)
+            except sqlite3.DatabaseError:
+                return None
+            return Repository(connection)
 
     def recover(self: "SqliteStore") -> None:
         # one engine uses the database at a time: the jobs it claimed were left unfinished
@@ -424,6 +454,33 @@ class SqliteStore(Store):
             )
             entry.state = CLAIMED
             return entry
+
+    def claim_many(
+        self: "SqliteStore",
+        queue: str,
+        *,
+        limit: int,
+        lease: float,
+        tenant: str | None = None,
+    ) -> List[QueueEntry]:
+        now = self.clock()
+        where, params = _where([("queue = ?", queue), ("tenant = ?", tenant)])
+        with self._lock:
+            rows = self._all(
+                f"SELECT {_QUEUE_COLUMNS} FROM queue{where} AND {self._claimable()} "
+                f"{_QUEUE_ORDER} LIMIT ?",
+                [*params, now, now, max(0, int(limit))],
+            )
+            if not rows:
+                return []
+            entries = [_entry(row) for row in rows]
+            for entry in entries:
+                self._execute(
+                    f"UPDATE queue SET state = '{CLAIMED}', lease_until = ? WHERE id = ?",
+                    (now + lease, entry.id),
+                )
+                entry.state = CLAIMED
+            return entries
 
     def finish(self: "SqliteStore", entry_id: int) -> None:
         self._execute("DELETE FROM queue WHERE id = ?", (entry_id,))
