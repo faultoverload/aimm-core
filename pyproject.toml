@@ -22,6 +22,7 @@ dependencies = [
   "parsedatetime>=2.5",
   "pillow>=10.0.0",
   "pyparsing>=3.1.0",
+  "pyyaml>=6.0",
   "requests>=2.30.0",
   "rich>=13.7.0",
   "tomli>=2.0.1; python_version < '3.11'",
@@ -199,3 +200,8 @@ no_implicit_optional = true
 warn_unused_ignores = true
 warn_unreachable = true
 warn_no_return = true
+
+# pyyaml ships no stubs in this environment; the rules are read as plain dictionaries
+[[tool.mypy.overrides]]
+module = ["yaml"]
+ignore_missing_imports = true
