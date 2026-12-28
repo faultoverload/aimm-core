@@ -217,6 +217,19 @@ async def _run(engine: "Engine") -> None:
     await run_engine(engine)
 
 
+async def _run_with_api(engine: "Engine") -> None:
+    """Run the engine, with the API served beside it.
+
+    The API is mounted after the engine is opened, so that it uses the engine's own
+    database connection: the engine stays the only writer of the file.
+    """
+    from .api.engine import mount_api
+
+    engine.open()
+    mount_api(engine)
+    await run_engine(engine)
+
+
 def run_command(args: argparse.Namespace) -> int:
     """Run the engine until interrupted (``aimm run``)."""
     import rich
@@ -240,7 +253,7 @@ def run_command(args: argparse.Namespace) -> int:
         )
         return 1
     try:
-        asyncio.run(_run(engine))
+        asyncio.run(_run_with_api(engine))
     except KeyboardInterrupt:
         rich.print("Exiting...")
     except Exception as e:
