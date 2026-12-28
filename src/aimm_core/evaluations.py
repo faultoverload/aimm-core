@@ -16,7 +16,7 @@ import time
 from dataclasses import MISSING, asdict, dataclass, fields
 from typing import TYPE_CHECKING, Any, Dict, Iterator
 
-from .listing import Listing
+from .listing import Listing, url_identity
 
 if TYPE_CHECKING:
     from .store import StoreScope
@@ -85,7 +85,7 @@ class EvaluationRecord:
             item=item,
             marketplace=listing.marketplace,
             id=listing.id,
-            url=listing.post_url.split("?")[0],
+            url=url_identity(listing.marketplace, listing.post_url),
             title=listing.title,
             price=listing.price,
             location=listing.location,

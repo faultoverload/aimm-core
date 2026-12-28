@@ -21,6 +21,8 @@ import re
 import sqlite3
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
+from ..listing import url_identity
+
 __all__ = [
     "LISTING_RETENTION_DAYS",
     "USER_ACTION_RETENTION_DAYS",
@@ -60,9 +62,15 @@ def content_hash(title: str, description: str) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
 
 
-def normalize_url(url: str) -> str:
-    """A listing's URL without its query string (what a bookmark holds)."""
-    return (url or "").split("?")[0]
+def normalize_url(url: str, source_id: str = "") -> str:
+    """A listing's URL as it is stored.
+
+    Without its query string, unless the source's marketplace says the listing's identity
+    lives there (PublicSurplus: ``?auc=4151430``). What a bookmark holds is the URL
+    without the query, but a source whose identity is in the query keeps it: two listings
+    of such a source share the path.
+    """
+    return url_identity(source_id, url or "")
 
 
 def listing_identity(source_id: str, native_id: str) -> str:
@@ -212,7 +220,7 @@ class Repository:
         A listing is found by its source and its native id; the URL is the second key. The
         row that is returned says whether it was new (``is_new``).
         """
-        url = normalize_url(url)
+        url = normalize_url(url, source_id)
         digest = content_hash or content_hash_fn(title, description)
         existing = self.conn.execute(
             "SELECT id FROM listings WHERE source_id = ? AND source_listing_id = ?",

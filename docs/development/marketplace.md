@@ -242,6 +242,7 @@ class ExampleMarketplace(Marketplace[ExampleMarketplaceConfig, ExampleItemConfig
 | `host` | `""` | The site this marketplace reads. Two marketplaces that read the same site name the same host, so that aimm keeps one gap between their requests. Empty: the marketplace's own `market_type` is the host. |
 | `crawl_delay` | `0.0` | The minimum seconds between two requests to the host (a `Crawl-delay` in its robots.txt). The gap is kept between every request to the host, not only between those of one section or one hunt. `0`: no minimum. |
 | `jitter` | `0.0` | The seconds of random extra wait added to the crawl delay, so that the requests of one host are spread out instead of all released at the same moment. |
+| `url_identity_in_query` | `False` | Whether a listing's identity lives in the URL's query string. Some sites put it there (PublicSurplus: `/sms/auction/view?auc=4151430`), so two listings of one such site share the path; the query is then part of the listing's key and is kept. |
 | `display_separately` | `False` | Whether the marketplace's listings must never be mixed with other marketplaces' in one message (a marketplace's terms may require it). |
 | `is_default` | `False` | The type of a section that names none when several marketplaces are installed. |
 | `thread_safe` | `False` | Whether the engine may call one instance from several threads at once. Leave it `False` unless you are sure. |
