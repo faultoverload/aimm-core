@@ -219,6 +219,8 @@ class DemoAI(AIBackend):
         # the answer a batched request gets, and what it is said to have used
         self.batch_answer: str = ""
         self.batch_usage: Tuple[int, int] | None = None
+        # what an ordinary request is said to have used
+        self.usage: Tuple[int, int] | None = None
         # every batched request: the prompt, and the listings it was about
         self.batch_requests: List[Dict[str, Any]] = []
 
@@ -251,6 +253,8 @@ class DemoAI(AIBackend):
         if system == BATCH_SYSTEM and self.batch_answer:
             # a batched request is answered by the batch's answer, not the usual one
             return self.batch_answer
+        if self.usage is not None:
+            self.last_usage = self.usage
         answer = self.answers.pop(0) if self.answers else self.default_answer
         if isinstance(answer, Exception):
             raise answer

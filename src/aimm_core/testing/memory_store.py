@@ -471,23 +471,6 @@ class MemoryStore(Store):
             for key in [k for k in self._schedule if k[0] == tenant and timer in (None, k[1])]:
                 del self._schedule[key]
 
-    # --- runs ---------------------------------------------------------------------------------
-
-    def run_get(self: "MemoryStore", tenant: str, run_id: str) -> Dict[str, Any] | None:
-        with self._lock:
-            found = self._runs.get((tenant, run_id))
-            return loads(found) if found is not None else None
-
-    def run_put(self: "MemoryStore", tenant: str, run_id: str, record: Mapping[str, Any]) -> None:
-        with self._lock:
-            self._runs[(tenant, run_id)] = dumps(dict(record))
-
-    def run_list(self: "MemoryStore", tenant: str) -> List[Dict[str, Any]]:
-        with self._lock:
-            found = [loads(text) for (t, _), text in self._runs.items() if t == tenant]
-        found.sort(key=lambda r: float(r.get("started_at") or 0), reverse=True)
-        return found
-
     # --- state --------------------------------------------------------------------------------
 
     def state_get(self: "MemoryStore", tenant: str, key: str) -> Any:

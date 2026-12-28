@@ -74,6 +74,7 @@ from ..store import FAILED, SHARED, QueueEntry
 from ..user import User, price_dropped
 from ..utils import CounterItem, hilight
 from .providers import Handle
+from .runs import RunTracker
 
 if TYPE_CHECKING:
     from .engine import Engine
@@ -333,6 +334,8 @@ async def search(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
         return instance.search_pages(item_config)
 
     found = set()
+    # the run of this search: what it saw and what it costs
+    run_of(engine, tenant, entry).start(source_id=market_type, search_id=marketplace_config.name)
     for page in await handle.call(pages):
         if engine.is_paused(tenant):
             return
@@ -364,6 +367,10 @@ async def search(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
             engine.enqueue(
                 "seen", tenant, _listing_job(entry, listing, first=count == 0), run=entry.run
             )
+    # the run of this search: the listings it saw, and whether it found anything new
+    run_of(engine, tenant, entry).add_listings(seen=len(found))
+    # a search that queued nothing is over; one that queued work is over when that work is
+    _finish_run_if_done(engine, tenant, entry)
 
 
 def reconsider(
@@ -487,7 +494,9 @@ async def full(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
     if reason is not None:
         exclude(tenant, listing, item_config, reason)
         return
-    engine.enqueue("evaluate", tenant, _listing_job(entry, listing), run=entry.run)
+    # the batched evaluator: it decides whether the listings of the run are asked about
+    # together or one by one
+    engine.enqueue("evaluate_batch", tenant, _listing_job(entry, listing), run=entry.run)
 
 
 def log_rating(tenant: "Tenant", listing: Listing, item: str, res: AIResponse) -> None:
@@ -524,6 +533,82 @@ async def rate(
     return AIResponse(5, AIResponse.NOT_EVALUATED)
 
 
+async def rate_with_usage(
+    engine: "Engine",
+    tenant: "Tenant",
+    entry: QueueEntry,
+    listing: Listing,
+    item_config: ItemConfig,
+    marketplace_config: MarketplaceConfig,
+) -> AIResponse:
+    """The rating of the listing, and what the call that gave it used.
+
+    The tokens the provider reported are added to the run of the search, so that the run
+    says what the AI cost.
+    """
+    for name, handle in tenant.agents(item_config, marketplace_config):
+        try:
+            res = await handle.call(
+                handle.instance.evaluate,
+                listing,
+                item_config,
+                marketplace_config,
+                tenant.store,
+                tenant.counter,
+            )
+        except Exception as e:
+            tenant.logger.error(
+                f"""{hilight("[AI]", "fail")} Failed to get an answer from {name}: {e}"""
+            )
+            continue
+        _record_ai_usage(engine, tenant, entry, handle)
+        return res
+    return AIResponse(5, AIResponse.NOT_EVALUATED)
+
+
+# --- the run of a search ---------------------------------------------------------------------------
+# The run of a search is the history the card asks for: what the search saw, what the AI
+# calls it made cost. The run is started by the search stage and finished when the search
+# has no more work to do; every write to it is best effort, so a search never fails
+# because of it.
+
+
+def run_of(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> "RunTracker":
+    """The tracker of the run this job belongs to."""
+    return RunTracker(engine, tenant).track(entry.run)
+
+
+def _record_ai_usage(
+    engine: "Engine",
+    tenant: "Tenant",
+    entry: QueueEntry,
+    handle: Any,
+) -> None:
+    """Add what the AI's last call used to the run of the search.
+
+    The provider's own count is used: the number of tokens it reported, not an estimate.
+    A service that reports nothing adds nothing.
+    """
+    usage = getattr(handle.instance, "last_usage", None)
+    if not usage:
+        return
+    try:
+        sent, received = usage
+    except (TypeError, ValueError):
+        return
+    run_of(engine, tenant, entry).add_ai_usage(int(sent or 0), int(received or 0))
+
+
+def _finish_run_if_done(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
+    """Finish the run of the search when the search has no more work to do."""
+    tracker = run_of(engine, tenant, entry)
+    if tracker.run_id() is None:
+        return
+    if tracker.pending(entry.queue):
+        return
+    tracker.finish(status="ok")
+
+
 def ai_failure_policy(item_config: ItemConfig, marketplace_config: MarketplaceConfig) -> str:
     """What aimm does with a listing no AI service could rate.
 
@@ -540,7 +625,7 @@ async def evaluate(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> Non
     if job is None:
         return
     listing, item_config, marketplace_config, _ = job
-    res = await rate(tenant, listing, item_config, marketplace_config)
+    res = await rate_with_usage(engine, tenant, entry, listing, item_config, marketplace_config)
     log_rating(tenant, listing, item_config.name, res)
     if res.comment == AIResponse.NOT_EVALUATED:
         # no AI service answered: the policy decides what happens to the listing
@@ -580,6 +665,7 @@ async def evaluate(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> Non
                 days=tenant.days,
             )
             tenant.counter.increment(CounterItem.EXCLUDED_LISTING, item_config.name)
+            _finish_run_if_done(engine, tenant, entry)
             return
     engine.enqueue("decide", tenant, {**entry.payload, "rating": asdict(res)}, run=entry.run)
 
@@ -650,6 +736,25 @@ def batch_size_of(tenant: "Tenant", entry: QueueEntry) -> int:
     return 1
 
 
+def _batched(tenant: "Tenant", entry: QueueEntry) -> bool:
+    """Whether the listings of this job are asked about together.
+
+    The AI service that answers says so: it has to support batches, and its section has
+    to ask for them. Without that, the listings are rated one by one.
+    """
+    target = tenant.target(entry.payload.get("item", ""), entry.payload.get("marketplace", ""))
+    if target is None:
+        return False
+    item_config, marketplace_config, _ = target
+    for _, agent in tenant.agents(item_config, marketplace_config):
+        if not getattr(agent.instance, "supports_batch", False):
+            continue
+        mode = getattr(getattr(agent.instance, "config", None), "batch_mode", "per_listing")
+        if mode == "batched":
+            return True
+    return False
+
+
 def _batch_groups(tenant: "Tenant", entries: List[QueueEntry]) -> List[List[QueueEntry]]:
     """The jobs of a batch, grouped by what they have in common.
 
@@ -684,7 +789,15 @@ async def _rate_group(engine: "Engine", tenant: "Tenant", group: List[QueueEntry
         jobs.append((entry, listing))
     if not listings:
         return
-    verdicts = await _batch_verdicts(tenant, listings, item_config, marketplace_config)
+    if not _batched(tenant, group[0]):
+        # the AI is asked about one listing at a time: the ordinary stage does that, with
+        # the cache and the failure policy of aimm
+        for entry, _ in jobs:
+            engine.enqueue("evaluate", tenant, entry.payload, run=entry.run)
+        return
+    verdicts = await _batch_verdicts(
+        engine, tenant, group[0], listings, item_config, marketplace_config
+    )
     for entry, listing in jobs:
         verdict = verdicts.get(listing.id)
         if verdict is None:
@@ -703,7 +816,9 @@ async def _rate_group(engine: "Engine", tenant: "Tenant", group: List[QueueEntry
 
 
 async def _batch_verdicts(
+    engine: "Engine",
     tenant: "Tenant",
+    entry: QueueEntry,
     listings: List[Listing],
     item_config: ItemConfig,
     marketplace_config: MarketplaceConfig,
@@ -729,6 +844,7 @@ async def _batch_verdicts(
                 f"""{hilight("[AI-Error]", "fail")} Failed to get an answer from {name}: {e}"""
             )
             continue
+        _record_ai_usage(engine, tenant, entry, agent)
         if found:
             return found
     return {}
@@ -761,6 +877,7 @@ async def decide(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
             f"""{hilight("[Skip]", "fail")} Rating {hilight(f"{res.conclusion} ({res.score})")} for {listing.title} is below threshold {acceptable}."""
         )
         if sent is not None:
+            _finish_run_if_done(engine, tenant, entry)
             return
         record_evaluation(
             tenant.store,
@@ -776,10 +893,12 @@ async def decide(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
             days=tenant.days,
         )
         tenant.counter.increment(CounterItem.EXCLUDED_LISTING, item_config.name)
+        _finish_run_if_done(engine, tenant, entry)
         return
     if sent is None:
         tenant.counter.increment(CounterItem.NEW_VALIDATED_LISTING, item_config.name)
     if not tenant.users_for(item_config, marketplace_config):
+        _finish_run_if_done(engine, tenant, entry)
         return
     group = entry.run
     # the listing waits for its message; one message (job) per search
@@ -796,6 +915,8 @@ async def decide(engine: "Engine", tenant: "Tenant", entry: QueueEntry) -> None:
         run=entry.run,
         key=group,
     )
+    # the search is over when its last listing is decided
+    _finish_run_if_done(engine, tenant, entry)
 
 
 def message_groups(

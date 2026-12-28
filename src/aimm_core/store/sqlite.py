@@ -13,8 +13,10 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar, Dict, List, Mapping, Sequence, Tuple
+from typing import Any, ClassVar, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from ..estate_hunter.migrations import apply_migrations
+from ..estate_hunter.repository import Repository
 from ..utils import hilight
 from .base import (
     CLAIMED,
@@ -80,15 +82,6 @@ CREATE TABLE IF NOT EXISTS state (
     value TEXT NOT NULL,
     PRIMARY KEY (tenant, key)
 );
-CREATE TABLE IF NOT EXISTS runs (
-    tenant TEXT NOT NULL,
-    run_id TEXT NOT NULL,
-    started_at REAL NOT NULL DEFAULT 0,
-    finished_at REAL NOT NULL DEFAULT 0,
-    record TEXT NOT NULL,
-    PRIMARY KEY (tenant, run_id)
-);
-CREATE INDEX IF NOT EXISTS runs_started ON runs (tenant, started_at);
 """
 
 # the columns of a queue entry, in QueueEntry's terms
@@ -144,6 +137,9 @@ class SqliteStore(Store):
             if self.path != ":memory:":
                 Path(self.path).parent.mkdir(parents=True, exist_ok=True)
             self._db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+            # the rows are read by name as well as by position (the product repository reads
+            # them by name)
+            self._db.row_factory = sqlite3.Row
             if self.path != ":memory:":
                 self._db.execute("PRAGMA journal_mode=WAL")
             self._db.executescript(SCHEMA)
@@ -156,6 +152,31 @@ class SqliteStore(Store):
     def close(self: "SqliteStore") -> None:
         with self._lock:
             self._db.close()
+
+    def adopt_product_connection(self: "SqliteStore", connection: sqlite3.Connection) -> None:
+        """Use another connection to the same database for the product tables.
+
+        The product tables live in the same file as aimm's own tables, but a caller may
+        open the file a second time (the viewer does, read-only). The store then writes the
+        run history and the source health through that connection.
+        """
+        self._product_connection = connection
+
+    def product_repository(self: "SqliteStore") -> Optional[Any]:
+        """The repository of the product tables, when they are there.
+
+        The product migrations are applied when the store is opened, so that the run
+        history and the source health have their tables. A database that cannot hold them
+        (a read-only file, an old file) simply has no repository: the engine keeps no
+        history and goes on working.
+        """
+        with self._lock:
+            connection = getattr(self, "_product_connection", None) or self._db
+            try:
+                apply_migrations(connection)
+            except sqlite3.DatabaseError:
+                return None
+            return Repository(connection)
 
     def recover(self: "SqliteStore") -> None:
         # one engine uses the database at a time: the jobs it claimed were left unfinished
@@ -561,34 +582,6 @@ class SqliteStore(Store):
     def schedule_delete(self: "SqliteStore", tenant: str, timer: str | None = None) -> None:
         where, params = _where([("tenant = ?", tenant), ("timer = ?", timer)])
         self._execute(f"DELETE FROM schedule{where}", params)
-
-    # --- runs ---------------------------------------------------------------------------------
-
-    def run_get(self: "SqliteStore", tenant: str, run_id: str) -> Dict[str, Any] | None:
-        rows = self._all(
-            "SELECT record FROM runs WHERE tenant = ? AND run_id = ?", (tenant, run_id)
-        )
-        return loads(rows[0][0]) if rows else None
-
-    def run_put(self: "SqliteStore", tenant: str, run_id: str, record: Mapping[str, Any]) -> None:
-        self._execute(
-            "INSERT OR REPLACE INTO runs (tenant, run_id, started_at, finished_at, record) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (
-                tenant,
-                run_id,
-                float(record.get("started_at") or 0),
-                float(record.get("finished_at") or 0),
-                dumps(dict(record)),
-            ),
-        )
-
-    def run_list(self: "SqliteStore", tenant: str) -> List[Dict[str, Any]]:
-        rows = self._all(
-            "SELECT record FROM runs WHERE tenant = ? ORDER BY started_at DESC, rowid DESC",
-            (tenant,),
-        )
-        return [loads(row[0]) for row in rows]
 
     # --- state --------------------------------------------------------------------------------
 

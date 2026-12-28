@@ -150,6 +150,19 @@ class Store(Provider):
     def close(self: "Store") -> None:
         """Release the store; it is not used afterwards."""
 
+    def product_repository(self: "Store") -> Optional[Any]:
+        """The repository of the product tables, when this store holds them.
+
+        The product tables (``hunts``, ``listings``, ``verdicts``, the rule tables,
+        ``watchlist``, ``source_health``, ``runs``) live in the same database as aimm's own
+        tables. A store that holds them answers with a
+        ``aimm_core.estate_hunter.repository.Repository``; a store that does not answers
+        with None, and the engine keeps no run history and no source health.
+
+        The default is None: only a store that really holds those tables says so.
+        """
+        return None
+
     def recover(self: "Store") -> None:
         """Called when an engine starts, before it claims jobs.
 
@@ -404,24 +417,6 @@ class Store(Provider):
         """Forget a timer, or every timer of a tenant."""
         raise NotImplementedError
 
-    # --- runs ---------------------------------------------------------------------------------
-
-    def run_get(self: "Store", tenant: str, run_id: str) -> Dict[str, Any] | None:
-        """What one run of a tenant cost and saw, or None if there is no such run.
-
-        The run holds at least ``run_id`` and the counters of the run (see
-        ``utils.RunCounters``).
-        """
-        raise NotImplementedError
-
-    def run_put(self: "Store", tenant: str, run_id: str, record: Mapping[str, Any]) -> None:
-        """Save a run, replacing an earlier one with the same id."""
-        raise NotImplementedError
-
-    def run_list(self: "Store", tenant: str) -> List[Dict[str, Any]]:
-        """The runs of a tenant, newest first."""
-        raise NotImplementedError
-
     # --- state --------------------------------------------------------------------------------
 
     def state_get(self: "Store", tenant: str, key: str) -> Any:
@@ -512,20 +507,6 @@ class StoreScope:
 
     def evaluation_delete(self: "StoreScope", **conditions: Any) -> int:
         return self.store.evaluation_delete(self.tenant, **conditions)
-
-    # --- runs ---------------------------------------------------------------------------------
-
-    def run_get(self: "StoreScope", run_id: str) -> Dict[str, Any] | None:
-        """What one run of the tenant cost and saw, or None if there is no such run."""
-        return self.store.run_get(self.tenant, run_id)
-
-    def run_put(self: "StoreScope", run_id: str, record: Mapping[str, Any]) -> None:
-        """Save a run of the tenant, replacing an earlier one with the same id."""
-        self.store.run_put(self.tenant, run_id, record)
-
-    def run_list(self: "StoreScope") -> List[Dict[str, Any]]:
-        """The runs of the tenant, newest first."""
-        return self.store.run_list(self.tenant)
 
     # --- state --------------------------------------------------------------------------------
 

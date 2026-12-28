@@ -8,8 +8,14 @@ read them the same way.
 
 from __future__ import annotations
 
+import sqlite3
+from pathlib import Path
+
 import pytest
 
+from aimm_core.estate_hunter.migrations import apply_migrations
+from aimm_core.estate_hunter.records import RunRecorder
+from aimm_core.estate_hunter.repository import Repository
 from aimm_core.store import StoreScope
 from aimm_core.utils import (
     Counter,
@@ -91,13 +97,18 @@ def test_a_run_with_nothing_is_empty() -> None:
     assert run.listings_seen == 0
 
 
-def test_a_run_is_written_to_the_store(tenant_store: StoreScope) -> None:
+def test_a_run_is_written_to_the_product_table(tmp_path: Path) -> None:
+    # the run history lives in the product schema's `runs` table, not in aimm's own tables
+    conn = sqlite3.connect(tmp_path / "eh.db")
+    conn.row_factory = sqlite3.Row
+    apply_migrations(conn)
+    recorder = RunRecorder(Repository(conn))
     run = RunCounters()
     run.add_usage(1200, 300)
     run.add_cost(0.0125)
     run.add_listings(seen=5, new=2, filtered=1)
-    tenant_store.run_put("run-1", run.to_dict())
-    saved = tenant_store.run_get("run-1")
+    started = recorder.start(source_id="peoples", run_token="run-1")
+    saved = recorder.finish(started["id"], run)
     assert saved is not None
     assert saved["tokens_in"] == 1200
     assert saved["tokens_out"] == 300
@@ -106,14 +117,21 @@ def test_a_run_is_written_to_the_store(tenant_store: StoreScope) -> None:
     assert saved["listings_seen"] == 5
 
 
-def test_the_runs_of_a_tenant_are_listed(tenant_store: StoreScope) -> None:
+def test_the_runs_of_a_source_are_listed(tmp_path: Path) -> None:
+    conn = sqlite3.connect(tmp_path / "eh.db")
+    conn.row_factory = sqlite3.Row
+    apply_migrations(conn)
+    recorder = RunRecorder(Repository(conn))
     for name in ("run-1", "run-2"):
-        run = RunCounters()
-        run.add_usage(10, 1)
-        tenant_store.run_put(name, {**run.to_dict(), "run_id": name})
-    runs = tenant_store.run_list()
-    assert sorted(r["run_id"] for r in runs) == ["run-1", "run-2"]
+        started = recorder.start(source_id="peoples", run_token=name)
+        recorder.finish(started["id"], RunCounters())
+    runs = recorder.list(source_id="peoples")
+    assert sorted(r["run_token"] for r in runs) == ["run-1", "run-2"]
 
 
-def test_a_run_that_is_not_there_is_none(tenant_store: StoreScope) -> None:
-    assert tenant_store.run_get("nothing") is None
+def test_a_run_that_is_not_there_is_none(tmp_path: Path) -> None:
+    conn = sqlite3.connect(tmp_path / "eh.db")
+    conn.row_factory = sqlite3.Row
+    apply_migrations(conn)
+    recorder = RunRecorder(Repository(conn))
+    assert recorder.get(1234) is None
