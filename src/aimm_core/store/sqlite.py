@@ -156,6 +156,14 @@ class SqliteStore(Store):
         with self._lock:
             return self._db.execute(sql, params)
 
+    def product_connection(self: "SqliteStore") -> sqlite3.Connection:
+        """The connection to the database the product tables live in.
+
+        It is the store's own connection: the product tables share the store's database
+        file, so that the engine stays the only writer of it.
+        """
+        return self._db
+
     def _all(self: "SqliteStore", sql: str, params: Sequence[Any] = ()) -> List[Any]:
         with self._lock:
             return self._db.execute(sql, params).fetchall()
