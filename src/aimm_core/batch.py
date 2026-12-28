@@ -25,6 +25,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 __all__ = [
     "INTEREST",
     "MAYBE",
+    "OPENCODE_GO_BASE_URL",
+    "OPENCODE_GO_MODEL",
     "SKIP",
     "VERDICTS",
     "BatchVerdict",
@@ -37,6 +39,14 @@ INTEREST = "INTEREST"
 MAYBE = "MAYBE"
 SKIP = "SKIP"
 VERDICTS = (INTEREST, MAYBE, SKIP)
+
+# The OpenCode Go endpoint, the AI service of the estate-hunter hunt. It is an
+# OpenAI-compatible endpoint, so it is reached through the ordinary OpenAI-compatible
+# backend: an [ai.*] section with provider = "openai", this base_url and this model.
+# These are the endpoint and the model the legacy app (faultoverload/estate-hunter,
+# src/classifier.py) used, so that the hunt keeps talking to the same service.
+OPENCODE_GO_BASE_URL = "https://opencode.ai/zen/go/v1"
+OPENCODE_GO_MODEL = "deepseek-v4-pro"
 
 # what the model is told to return; the same words in the answer of the model
 FORMAT = (

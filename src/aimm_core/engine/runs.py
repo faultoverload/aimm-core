@@ -180,9 +180,10 @@ class RunTracker:
             if name == stage:
                 # the jobs of this stage that are not the one asking: the queue holds the
                 # other listings of the run
-                count += self.engine.store.queue_count(
-                    name, tenant=self.tenant.name, run=self._token
-                ) - 1
+                count += (
+                    self.engine.store.queue_count(name, tenant=self.tenant.name, run=self._token)
+                    - 1
+                )
                 continue
             count += self.engine.store.queue_count(name, tenant=self.tenant.name, run=self._token)
         return max(0, count)

@@ -20,7 +20,7 @@ from aimm_core.engine.records import EngineRecords
 from aimm_core.estate_hunter.records import SourceHealthState
 from aimm_core.store.sqlite import SqliteStore
 from tests.conftest import DemoAI, demo_listing
-from tests.engine_util import base_config, detailed, make_engine, stock, tenant_config
+from tests.engine_util import base_config, make_engine, stock, tenant_config
 
 
 def _engine(tmp_path: Path) -> Any:

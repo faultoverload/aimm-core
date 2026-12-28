@@ -50,6 +50,7 @@ from ..utils import hash_dict, hilight
 from . import pipeline
 from .crawl_delay import HostGates
 from .providers import Handle, ProviderPool
+from .records import EngineRecords
 from .schedule import (
     Clock,
     Quotas,
@@ -67,7 +68,6 @@ from .sources import (
     monitor_settings,
     tenant_config_data,
 )
-from .records import EngineRecords
 from .tenant import Tenant
 
 __all__ = ["DEFAULT_CONCURRENCY", "Engine", "EngineOptions"]
@@ -194,7 +194,7 @@ class Engine:
         goes on working.
         """
         if self._records is _UNSET:
-            self._records = EngineRecords.for_store(self._store)
+            self._records = EngineRecords.for_store(self._store, self.logger)
         return self._records
 
     # --- starting and stopping ----------------------------------------------------------------

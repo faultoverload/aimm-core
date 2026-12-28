@@ -292,7 +292,7 @@ class AIConfig(BaseConfig):
         if not isinstance(self.api_key_var, str) or not self.api_key_var.strip():
             raise ValueError(
                 f"AI service {hilight(self.name)} api_key_var must be the name of an "
-                "environment variable, e.g. \"OPENCODE_GO_API_KEY\"."
+                'environment variable, e.g. "OPENCODE_GO_API_KEY".'
             )
         self.api_key_var = self.api_key_var.strip()
 

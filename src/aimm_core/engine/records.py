@@ -17,6 +17,7 @@ history. The pipeline therefore treats the records as optional everywhere.
 
 from __future__ import annotations
 
+from logging import Logger
 from typing import Any, Dict, List, Optional
 
 from ..estate_hunter.records import RunRecorder, SourceHealthState, SourceHealthWriter
@@ -32,13 +33,22 @@ __all__ = [
 class EngineRecords:
     """The run history and the source health, as the engine writes them."""
 
-    def __init__(self, repository: Repository) -> None:
+    def __init__(self, repository: Repository, logger: Optional[Logger] = None) -> None:
         self.repository = repository
         self.runs = RunRecorder(repository)
         self.health = SourceHealthWriter(repository)
+        # where a write that failed is said: a broken history is worth knowing about,
+        # but it is never worth breaking a search over
+        self.logger = logger
+
+    def _failed(self, what: str, error: Exception) -> None:
+        """Say that a write to the records did not work."""
+        if self.logger is None:
+            return
+        self.logger.warning(f"Could not write the {what}: {error}")
 
     @classmethod
-    def for_store(cls, store: Any) -> Optional["EngineRecords"]:
+    def for_store(cls, store: Any, logger: Optional[Logger] = None) -> Optional["EngineRecords"]:
         """The records of a store, or None when the store has no product tables.
 
         A store that does not answer with a repository simply has no records; the engine
@@ -56,7 +66,7 @@ class EngineRecords:
             return None
         if repository is None:
             return None
-        return cls(repository)
+        return cls(repository, logger)
 
     # --- the runs -----------------------------------------------------------------------------
 
@@ -78,23 +88,24 @@ class EngineRecords:
                 run_token=run_token,
                 started_at=started_at,
             )
-        except Exception:
+        except Exception as error:
             # the history is never worth breaking a search over
+            self._failed("run", error)
             return None
 
     def add_ai_usage(self, run_id: int, tokens_in: int, tokens_out: int) -> None:
         """Add what one call to the AI used to a run."""
         try:
             self.runs.add_usage(run_id, tokens_in, tokens_out)
-        except Exception:
-            pass
+        except Exception as error:
+            self._failed("token usage of a run", error)
 
     def add_ai_cost(self, run_id: int, amount: float) -> None:
         """Add what one call to the AI cost to a run."""
         try:
             self.runs.add_cost(run_id, amount)
-        except Exception:
-            pass
+        except Exception as error:
+            self._failed("cost of a run", error)
 
     def finish_run(
         self,
@@ -116,21 +127,24 @@ class EngineRecords:
                 error_detail=error_detail,
                 finished_at=finished_at,
             )
-        except Exception:
+        except Exception as error:
+            self._failed("end of a run", error)
             return None
 
     def list_runs(self, **conditions: Any) -> List[Dict[str, Any]]:
         """The runs, newest first."""
         try:
             return self.runs.list(**conditions)
-        except Exception:
+        except Exception as error:
+            self._failed("runs", error)
             return []
 
     def get_run(self, run_id: int) -> Optional[Dict[str, Any]]:
         """One run, by its id."""
         try:
             return self.runs.get(run_id)
-        except Exception:
+        except Exception as error:
+            self._failed("a run", error)
             return None
 
     # --- the health of the sources --------------------------------------------------------------
@@ -139,8 +153,8 @@ class EngineRecords:
         """The source worked."""
         try:
             self.health.ok(source_id, message=message)
-        except Exception:
-            pass
+        except Exception as error:
+            self._failed("health of a source", error)
 
     def source_failed(
         self,
@@ -152,19 +166,20 @@ class EngineRecords:
         """The source did not work; the state says how badly."""
         try:
             self.health.fail(source_id, state, message=message)
-        except Exception:
-            pass
+        except Exception as error:
+            self._failed("health of a source", error)
 
     def source_disabled(self, source_id: str, *, message: str = "") -> None:
         """The source is switched off."""
         try:
             self.health.disabled(source_id, message=message)
-        except Exception:
-            pass
+        except Exception as error:
+            self._failed("health of a source", error)
 
     def source_health(self) -> List[Dict[str, Any]]:
         """The state of every source."""
         try:
             return self.health.all()
-        except Exception:
+        except Exception as error:
+            self._failed("health of the sources", error)
             return []

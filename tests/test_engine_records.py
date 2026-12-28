@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 
 from aimm_core.engine.records import EngineRecords
 from aimm_core.estate_hunter.migrations import apply_migrations
@@ -41,8 +41,7 @@ class TestEngineRecords:
         assert EngineRecords.for_store(store) is not None
         conn = sqlite3.connect(tmp_path / "aimm.db")
         names = {
-            row[0]
-            for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
         assert "runs" in names
         assert "source_health" in names
@@ -51,9 +50,7 @@ class TestEngineRecords:
         store = _store_with_products(tmp_path)
         records = EngineRecords.for_store(store)
         assert records is not None
-        started = records.start_run(
-            source_id="peoples", hunt_id="estate-sale", run_token="tok-1"
-        )
+        started = records.start_run(source_id="peoples", hunt_id="estate-sale", run_token="tok-1")
         assert started is not None
         assert started["status"] == "running"
         finished = records.finish_run(started["id"], status="ok")

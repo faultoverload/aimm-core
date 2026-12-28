@@ -146,7 +146,10 @@ class TestRunRecorder:
         recorder = RunRecorder(repo)
         run = recorder.start(source_id="peoples", run_token="tok-2")
         finished = recorder.finish(
-            run["id"], RunCounters(), status="failed", error_kind="login_required",
+            run["id"],
+            RunCounters(),
+            status="failed",
+            error_kind="login_required",
             error_detail="the session expired",
         )
         assert finished is not None

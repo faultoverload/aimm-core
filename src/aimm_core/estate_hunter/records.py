@@ -107,7 +107,9 @@ class SourceHealthWriter:
             now=now,
         )
 
-    def ok(self, source_id: str, *, message: str = "", session_valid: Optional[bool] = None) -> None:
+    def ok(
+        self, source_id: str, *, message: str = "", session_valid: Optional[bool] = None
+    ) -> None:
         """The source worked."""
         self._write(source_id, SourceHealthState.OK, message=message, session_valid=session_valid)
 
