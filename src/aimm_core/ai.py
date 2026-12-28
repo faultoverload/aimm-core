@@ -245,6 +245,16 @@ class AIConfig(BaseConfig):
     requires_api_key: ClassVar[bool] = False
 
     api_key: str | None = None
+    # the environment variable the key is read from, when the section names one. Without
+    # it the provider's own variable (api_key_env above) is used. A section that talks to
+    # a server of its own (OpenCode Go, a self-hosted model, a gateway) names its own
+    # variable, so that the key of one service is never confused with the key of another.
+    #
+    # The name is api_key_var and not api_key_env on purpose: api_key_env belongs to the
+    # provider, which sets it as a class attribute. A section may not take that name, or
+    # the section's own variable would take the provider's place and the provider's own
+    # variable would stop being read.
+    api_key_var: str | None = None
     # the provider of the section (see plugins.Registry.resolve)
     provider: str | None = None
     model: str | None = None
@@ -276,17 +286,29 @@ class AIConfig(BaseConfig):
             raise ValueError(supported_ai_backends.unknown_message(self.name, provider))
         self.provider = provider
 
+    def handle_api_key_var(self: "AIConfig") -> None:
+        if self.api_key_var is None:
+            return
+        if not isinstance(self.api_key_var, str) or not self.api_key_var.strip():
+            raise ValueError(
+                f"AI service {hilight(self.name)} api_key_var must be the name of an "
+                "environment variable, e.g. \"OPENCODE_GO_API_KEY\"."
+            )
+        self.api_key_var = self.api_key_var.strip()
+
     def handle_api_key(self: "AIConfig") -> None:
-        if self.api_key is None and self.api_key_env:
-            self.api_key = os.environ.get(self.api_key_env) or None
+        # the variable the section names, else the one its provider names.
+        # The fields are handled in the order they are declared, so this may run before
+        # the section's own variable is checked: a variable that is not a name is ignored
+        # here and refused by handle_api_key_var.
+        variable = self.api_key_var if isinstance(self.api_key_var, str) else None
+        variable = variable or self.api_key_env
+        if self.api_key is None and variable:
+            self.api_key = os.environ.get(variable) or None
         if self.api_key is None:
             if self.requires_api_key and self.enabled is not False:
-                example = f'"${{{self.api_key_env}}}"' if self.api_key_env else '"..."'
-                where = (
-                    f", or set the environment variable {self.api_key_env}"
-                    if self.api_key_env
-                    else ""
-                )
+                example = f'"${{{variable}}}"' if variable else '"..."'
+                where = f", or set the environment variable {variable}" if variable else ""
                 raise ValueError(
                     f"AI service {hilight(self.name)} requires a string api_key, e.g. "
                     f"api_key = {example}{where}."
